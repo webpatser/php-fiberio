@@ -104,8 +104,10 @@ the stream operation. The exception is thrown as soon as control returns
 to PHP code:
 
 - `fread()`, `fgets()` and friends throw the waiter's exception.
-- pdo_mysql raises its own `PDOException`, and PHP chains the waiter's
-  exception as its `getPrevious()`.
+- pdo_mysql (`$pdo->query()`, `exec()`, `execute()` and friends) throws
+  the waiter's exception itself: there is no `PDOException` and nothing
+  is chained through `getPrevious()`. Catch the waiter's exception type
+  around PDO calls if the waiter can throw.
 - A fiber destroyed while suspended in the waiter receives PHP's graceful
   exit, which unwinds the fiber (its `finally` blocks run) and leaves the
   connection intact and closable.
