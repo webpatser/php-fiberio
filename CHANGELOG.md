@@ -23,8 +23,8 @@ minor and are called out in the entry.
   freed when the connection closes.
 - `FiberIo\RevoltWaiter`, a ready-made waiter on the Revolt event loop.
 - A waiter exception fails the stream operation and stays pending, so it
-  is thrown when control returns to PHP (and chained as the previous
-  exception of pdo_mysql's `PDOException`).
+  is thrown when control returns to PHP. pdo_mysql calls throw the
+  waiter's exception itself, with no `PDOException` around it.
 - TLS on hooked `tcp://` client streams (`PHP_STREAM_OPTION_CRYPTO_API`):
   own `SSL_CTX`/`SSL` over a non-blocking socket BIO, handshake, reads and
   writes wait through the waiter inside a fiber and `poll()` outside. The
