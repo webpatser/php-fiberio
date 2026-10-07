@@ -30,14 +30,21 @@ $client = function (string $name) use ($server, $ssl, &$log): void {
     fclose($c['stream']);
 };
 
+// Interleaving shows as both fibers parked in the waiter at the same time,
+// which holds however slow the machine is (Valgrind).
+$maxParked = 0;
 $start = microtime(true);
-TestLoop::run([new Fiber(fn () => $client('a')), new Fiber(fn () => $client('b'))], 10.0);
+TestLoop::run([new Fiber(fn () => $client('a')), new Fiber(fn () => $client('b'))], 30.0,
+    function () use (&$maxParked): void {
+        $maxParked = max($maxParked, count(TestLoop::$waits));
+    });
 $elapsed = microtime(true) - $start;
 
 ksort($log);
 var_dump($log);
-// Each reply takes 300 ms on the server; sequential would be at least 0.6 s.
-var_dump($elapsed >= 0.29 && $elapsed < 0.58);
+var_dump($maxParked);
+// Each reply takes 300 ms on the server.
+var_dump($elapsed >= 0.29);
 var_dump(TestLoop::$calls >= 4);
 var_dump(TestLoop::$waits);
 
@@ -75,6 +82,7 @@ array(2) {
     string(6) "pong:b"
   }
 }
+int(2)
 bool(true)
 bool(true)
 array(0) {

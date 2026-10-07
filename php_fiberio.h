@@ -21,6 +21,12 @@ extern zend_module_entry fiberio_module_entry;
 #define FIBERIO_READABLE 1
 #define FIBERIO_WRITABLE 2
 
+/* What a parked fiber is doing on a stream (fiberio_sock.parked). */
+#define FIBERIO_PARK_NONE  0
+#define FIBERIO_PARK_READ  1
+#define FIBERIO_PARK_WRITE 2
+#define FIBERIO_PARK_BOTH  (FIBERIO_PARK_READ | FIBERIO_PARK_WRITE)
+
 typedef enum {
 	FIBERIO_WAIT_READY = 0,   /* the fd is ready, retry the syscall */
 	FIBERIO_WAIT_TIMEOUT,     /* the timeout expired */
@@ -45,6 +51,13 @@ typedef struct {
 	/* Allocated with pemalloc(persistent). */
 	bool persistent;
 
+	/* Fibers parked in the waiter on this stream: FIBERIO_PARK_* bits of
+	 * the operations in flight, how many waits are in flight, and whether
+	 * PHP_STREAM_FLAG_NO_FCLOSE was already set before the first one. */
+	uint8_t parked;
+	uint32_t park_depth;
+	bool park_saved_nofclose;
+
 	/* TLS: NULL until the crypto API sets it up. */
 	fiberio_tls *tls;
 	/* Host part of the tcp:// address, the default peer name and SNI
@@ -55,8 +68,11 @@ typedef struct {
 } fiberio_sock;
 
 ZEND_BEGIN_MODULE_GLOBALS(fiberio)
-	/* The userland waiter, IS_UNDEF while disabled. */
+	/* The userland waiter as a Closure, IS_UNDEF while disabled, and its
+	 * call cache (resolved once in enable(); waiter_fcc.closure points at
+	 * the Closure held by waiter). */
 	zval waiter;
+	zend_fcall_info_cache waiter_fcc;
 	/* Factories that were registered for tcp and unix before enable(). */
 	php_stream_transport_factory saved_tcp;
 	php_stream_transport_factory saved_unix;
@@ -67,8 +83,10 @@ ZEND_EXTERN_MODULE_GLOBALS(fiberio)
 #define FIBERIO_G(v) ZEND_MODULE_GLOBALS_ACCESSOR(fiberio, v)
 
 /* fiberio.c */
-fiberio_wait_result fiberio_wait(fiberio_sock *sock, php_socket_t fd, int events,
-		int poll_events, struct timeval *timeout);
+fiberio_wait_result fiberio_wait(php_stream *stream, fiberio_sock *sock, int park,
+		php_socket_t fd, int events, int poll_events, struct timeval *timeout);
+bool fiberio_stream_busy(fiberio_sock *sock, int op);
+ssize_t fiberio_send_nowait(php_socket_t fd, const void *buf, size_t len, int flags);
 void fiberio_waiter_res_release(fiberio_sock *sock);
 void fiberio_deadline(struct timeval *deadline, const struct timeval *timeout);
 bool fiberio_remaining(const struct timeval *deadline, struct timeval *remaining);

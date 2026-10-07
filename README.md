@@ -68,8 +68,10 @@ function (resource $stream, int $events, ?float $timeout): bool
 ```
 
 - `$stream` is a stream resource wrapping a `dup()` of the socket. It exists
-  so an event loop can watch the descriptor. Do not read from it or write to
-  it. It is closed when the connection closes.
+  so an event loop can watch the descriptor. Do not read from it, write to
+  it, or change its blocking mode (`stream_set_blocking()`): the dup shares
+  the file status flags with the real socket. It is closed when the
+  connection closes.
 - `$events` is `READABLE`, `WRITABLE` or both.
 - `$timeout` is the remaining stream timeout in seconds, or `null` for no
   limit.
@@ -77,9 +79,24 @@ function (resource $stream, int $events, ?float $timeout): bool
   fiberio then turns the timeout into a failed operation with `timed_out`
   set, exactly as stock PHP does.
 
-Pass a Closure or an invokable object. The waiter is called with no class
-scope, so a `[$this, 'privateMethod']` array callable fails at call time;
-use first-class callable syntax (`$this->wait(...)`) instead.
+Any callable works: a Closure, an invokable object, `'Class::method'`, or
+`[$this, 'privateMethod']` from inside the class. `enable()` turns it into
+a Closure in the caller's scope and resolves it once, so a wait costs no
+callable lookup. The waiter (and the object it is bound to) is held until
+`disable()` or the end of the request.
+
+## One operation per stream at a time
+
+A fiber parked in the waiter owns the stream until it resumes:
+
+- Another read of the same stream while a read is parked, or another write
+  while a write is parked, throws `Error("stream is in use by another
+  fiber")` instead of sharing PHP's read buffer. On a plain socket one
+  reader and one writer may be parked at the same time. On a TLS stream any
+  second operation, including `stream_socket_enable_crypto()`, throws.
+- `fclose()` of a parked stream from another fiber is refused with PHP's
+  warning (`cannot close the provided stream, as it must not be manually
+  closed`) and returns `false`. Close it after the parked fiber resumed.
 
 ## When the waiter is called
 
@@ -173,9 +190,20 @@ values, `eof`, `timed_out`, notices, error texts) follows PHP's
 
 ## Limitations
 
+- **Persistent streams** (`pfsockopen()`, `PDO::ATTR_PERSISTENT`) are not
+  hooked: a persistent connection outlives the request and with it the
+  hook, so fiberio hands it to the transport that was registered before
+  `enable()`. Such connections block like stock PHP.
 - **TLS server side**: enabling crypto as a server on a stream accepted
   from a listener opened while the hook was enabled fails with a warning.
   Open listening sockets before `enable()`, or use `ssl://`.
+- **TLS cipher list**: without a `ciphers` option fiberio always uses PHP's
+  default cipher list, also on a PHP built with `--with-system-ciphers`
+  (where stock leaves OpenSSL's system default in place).
+- **TLS peer certificate capture** (`capture_peer_cert`,
+  `capture_peer_cert_chain`) builds the certificate objects with
+  `openssl_x509_read()`; with that function in `disable_functions` nothing
+  is captured.
 - **TLS session resumption** across streams (`stream_socket_enable_crypto()`
   with a session stream) only works between fiberio streams.
 - **TLS streams** report `tcp_socket/fiberio`, not `tcp_socket/ssl`, as
@@ -184,9 +212,10 @@ values, `eof`, `timed_out`, notices, error texts) follows PHP's
 - **accept()** on a listening socket opened while enabled blocks like stock.
 - **ZTS**: `enable()` throws on thread-safe builds, because the transport
   registry is process wide.
-- **Sharing a stream between fibers**: closing a stream from one fiber while
-  another fiber is suspended on it is a use-after-free in PHP's stream layer.
-  Give every fiber its own connection.
+- **Sharing a connection object between fibers**: `fclose()` is guarded
+  (see above), but C code that frees its stream directly is not. Destroying
+  a PDO or mysqli object in one fiber while another fiber is parked in a
+  query on it is not supported. Give every fiber its own connection.
 - **udp://** and **udg://** are not hooked.
 
 ## Requirements

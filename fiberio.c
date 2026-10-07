@@ -13,6 +13,8 @@
 #include <sys/time.h>
 #include <unistd.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <sys/socket.h>
 
 #include "php.h"
 #include "php_ini.h"
@@ -20,6 +22,8 @@
 #include "ext/standard/info.h"
 #include "Zend/zend_exceptions.h"
 #include "Zend/zend_fibers.h"
+#include "Zend/zend_closures.h"
+#include "Zend/zend_interfaces.h"
 #include "php_fiberio.h"
 #include "fiberio_arginfo.h"
 
@@ -74,6 +78,7 @@ static void fiberio_restore(void)
 	 * destructor that calls back into FiberIo\*. */
 	ZVAL_COPY_VALUE(&old, &FIBERIO_G(waiter));
 	ZVAL_UNDEF(&FIBERIO_G(waiter));
+	FIBERIO_G(waiter_fcc) = empty_fcall_info_cache;
 	zval_ptr_dtor(&old);
 }
 /* }}} */
@@ -144,6 +149,33 @@ static zend_resource *fiberio_waiter_res_get(fiberio_sock *sock, php_socket_t fd
 }
 /* }}} */
 
+/* {{{ Non-blocking send
+ *
+ * Linux honours MSG_DONTWAIT on send(). Darwin does not once the send buffer
+ * is full: send() on a blocking socket then sleeps in the kernel, which would
+ * freeze every fiber. There the descriptor is switched to O_NONBLOCK for the
+ * duration of the call and put back afterwards. */
+ssize_t fiberio_send_nowait(php_socket_t fd, const void *buf, size_t len, int flags)
+{
+#ifdef __APPLE__
+	int fl = fcntl(fd, F_GETFL, 0);
+	ssize_t n;
+	int err;
+
+	if (fl == -1 || (fl & O_NONBLOCK) || fcntl(fd, F_SETFL, fl | O_NONBLOCK) == -1) {
+		return send(fd, buf, len, flags | MSG_DONTWAIT);
+	}
+	n = send(fd, buf, len, flags | MSG_DONTWAIT);
+	err = errno;
+	fcntl(fd, F_SETFL, fl);
+	errno = err;
+	return n;
+#else
+	return send(fd, buf, len, flags | MSG_DONTWAIT);
+#endif
+}
+/* }}} */
+
 /* {{{ Waiting */
 
 /* The waiter (userland) may only run when switching fibers is legal and
@@ -165,9 +197,45 @@ static bool fiberio_can_call_waiter(void)
 
 /* Calls the waiter. Returns false when no waiter resource could be built, in
  * which case the caller falls back to poll(). */
-static bool fiberio_call_waiter(fiberio_sock *sock, php_socket_t fd, int events,
-		struct timeval *timeout, fiberio_wait_result *result)
+/* Marks the stream as having a fiber parked on it. While parked, fclose()
+ * from another fiber is refused (PHP_STREAM_FLAG_NO_FCLOSE) instead of
+ * freeing the stream under the parked fiber's feet. */
+static void fiberio_park(php_stream *stream, fiberio_sock *sock, int park)
 {
+	if (sock->park_depth++ == 0 && stream != NULL) {
+		sock->park_saved_nofclose = (stream->flags & PHP_STREAM_FLAG_NO_FCLOSE) != 0;
+		stream->flags |= PHP_STREAM_FLAG_NO_FCLOSE;
+	}
+	sock->parked |= park;
+}
+
+static void fiberio_unpark(php_stream *stream, fiberio_sock *sock, int park)
+{
+	sock->parked &= ~park;
+	if (--sock->park_depth == 0 && stream != NULL && !sock->park_saved_nofclose) {
+		stream->flags &= ~PHP_STREAM_FLAG_NO_FCLOSE;
+	}
+}
+
+/* True (with an Error thrown) when op would collide with a fiber parked on
+ * the same stream: a second reader or a second writer would share the read
+ * buffer or the partial write, and a TLS stream allows one operation at a
+ * time. */
+bool fiberio_stream_busy(fiberio_sock *sock, int op)
+{
+	int conflict = sock->tls != NULL ? FIBERIO_PARK_BOTH : op;
+
+	if (sock->parked & conflict) {
+		zend_throw_error(NULL, "stream is in use by another fiber");
+		return true;
+	}
+	return false;
+}
+
+static bool fiberio_call_waiter(php_stream *stream, fiberio_sock *sock, int park,
+		php_socket_t fd, int events, struct timeval *timeout, fiberio_wait_result *result)
+{
+	zend_fcall_info_cache fcc;
 	zend_fcall_info fci;
 	zval args[3], retval, callable;
 	zend_resource *res;
@@ -190,6 +258,7 @@ static bool fiberio_call_waiter(fiberio_sock *sock, php_socket_t fd, int events,
 	/* Hold our own reference: the waiter may call disable() or enable()
 	 * while it is suspended, which releases the stored callable. */
 	ZVAL_COPY(&callable, &FIBERIO_G(waiter));
+	fcc = FIBERIO_G(waiter_fcc);
 	ZVAL_UNDEF(&retval);
 
 	fci.size = sizeof(fci);
@@ -200,12 +269,15 @@ static bool fiberio_call_waiter(fiberio_sock *sock, php_socket_t fd, int events,
 	fci.param_count = 3;
 	fci.named_params = NULL;
 
-	rc = zend_call_function(&fci, NULL);
+	fiberio_park(stream, sock, park);
+	rc = zend_call_function(&fci, &fcc);
+	/* fclose() was refused while parked, so stream and sock are alive. A
+	 * C-level close from another fiber (a shared PDO connection) is not
+	 * covered; see the README. */
+	fiberio_unpark(stream, sock, park);
 
 	zval_ptr_dtor(&callable);
 
-	/* sock may not be touched from here on: while the fiber was suspended
-	 * the stream may have been closed. */
 	if (temporary) {
 		fiberio_res_drop(res);
 	}
@@ -273,8 +345,8 @@ static fiberio_wait_result fiberio_poll(php_socket_t fd, int poll_events, struct
 	}
 }
 
-fiberio_wait_result fiberio_wait(fiberio_sock *sock, php_socket_t fd, int events,
-		int poll_events, struct timeval *timeout)
+fiberio_wait_result fiberio_wait(php_stream *stream, fiberio_sock *sock, int park,
+		php_socket_t fd, int events, int poll_events, struct timeval *timeout)
 {
 	fiberio_wait_result result;
 
@@ -283,7 +355,7 @@ fiberio_wait_result fiberio_wait(fiberio_sock *sock, php_socket_t fd, int events
 		timeout = NULL;
 	}
 
-	if (fiberio_can_call_waiter() && fiberio_call_waiter(sock, fd, events, timeout, &result)) {
+	if (fiberio_can_call_waiter() && fiberio_call_waiter(stream, sock, park, fd, events, timeout, &result)) {
 		return result;
 	}
 
@@ -297,7 +369,8 @@ ZEND_FUNCTION(FiberIo_enable)
 {
 	zend_fcall_info fci;
 	zend_fcall_info_cache fcc;
-	zval old;
+	zval closure, old;
+	char *error = NULL;
 
 	ZEND_PARSE_PARAMETERS_START(1, 1)
 		Z_PARAM_FUNC(fci, fcc)
@@ -310,8 +383,40 @@ ZEND_FUNCTION(FiberIo_enable)
 	RETURN_THROWS();
 #endif
 
+	/* Turn the callable into a Closure once, here, where the caller's scope
+	 * is known (so [$this, 'privateMethod'] works), and resolve its call
+	 * cache once instead of on every wait. */
+	if (Z_TYPE(fci.function_name) == IS_OBJECT && Z_OBJCE(fci.function_name) == zend_ce_closure) {
+		ZVAL_COPY(&closure, &fci.function_name);
+	} else {
+		ZVAL_UNDEF(&closure);
+		zend_call_method_with_1_params(NULL, zend_ce_closure, NULL, "fromcallable", &closure, &fci.function_name);
+		if (EG(exception)) {
+			zval_ptr_dtor(&closure);
+			RETURN_THROWS();
+		}
+		if (Z_TYPE(closure) != IS_OBJECT) {
+			zval_ptr_dtor(&closure);
+			zend_throw_error(NULL, "FiberIo\\enable(): the waiter could not be converted to a Closure");
+			RETURN_THROWS();
+		}
+	}
+
+	if (!zend_is_callable_ex(&closure, NULL, 0, NULL, &fcc, &error)) {
+		zval_ptr_dtor(&closure);
+		zend_throw_error(NULL, "FiberIo\\enable(): invalid waiter: %s", error ? error : "not callable");
+		if (error) {
+			efree(error);
+		}
+		RETURN_THROWS();
+	}
+	if (error) {
+		efree(error);
+	}
+
 	if (!FIBERIO_G(enabled)) {
 		if (zend_hash_str_find(php_stream_xport_get_hash(), "tcp", sizeof("tcp") - 1) == NULL) {
+			zval_ptr_dtor(&closure);
 			zend_throw_error(NULL, "The tcp stream transport is not registered");
 			RETURN_THROWS();
 		}
@@ -321,7 +426,8 @@ ZEND_FUNCTION(FiberIo_enable)
 	}
 
 	ZVAL_COPY_VALUE(&old, &FIBERIO_G(waiter));
-	ZVAL_COPY(&FIBERIO_G(waiter), &fci.function_name);
+	ZVAL_COPY_VALUE(&FIBERIO_G(waiter), &closure);
+	FIBERIO_G(waiter_fcc) = fcc;
 	zval_ptr_dtor(&old);
 }
 
@@ -348,6 +454,7 @@ static PHP_GINIT_FUNCTION(fiberio)
 	ZEND_TSRMLS_CACHE_UPDATE();
 #endif
 	ZVAL_UNDEF(&fiberio_globals->waiter);
+	fiberio_globals->waiter_fcc = empty_fcall_info_cache;
 	fiberio_globals->saved_tcp = NULL;
 	fiberio_globals->saved_unix = NULL;
 	fiberio_globals->enabled = false;

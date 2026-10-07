@@ -33,9 +33,16 @@ minor and are called out in the entry.
   mysqlnd sees the same errors with the hook on and off.
 - `--with-fiberio-openssl[=DIR]`: OpenSSL found with pkg-config, including
   Homebrew's `openssl@3` on macOS; the extension still builds without it.
+- A second read (or write) of a stream another fiber is parked on throws
+  `Error("stream is in use by another fiber")`; on TLS streams any second
+  operation does. `fclose()` of a parked stream is refused with a warning.
+- `enable()` accepts any callable in the caller's scope (including private
+  methods) and resolves it once into a Closure.
 
 ### Notes
 
+- Persistent streams opened while enabled use the previous (stock)
+  transport, so they never outlive the hook.
 - Server-side TLS on streams accepted from a hooked listener is not
   supported.
 - DNS resolution stays a blocking `getaddrinfo()`.

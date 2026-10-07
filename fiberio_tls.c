@@ -156,7 +156,7 @@ static int fiberio_ssl_stream_index = -1;
 static int fiberio_bio_write(BIO *b, const char *buf, int len)
 {
 	php_socket_t fd = (php_socket_t) (intptr_t) BIO_get_data(b);
-	int flags = MSG_DONTWAIT;
+	int flags = 0;
 	ssize_t n;
 
 #ifdef MSG_NOSIGNAL
@@ -164,7 +164,7 @@ static int fiberio_bio_write(BIO *b, const char *buf, int len)
 #endif
 
 	BIO_clear_retry_flags(b);
-	n = send(fd, buf, (size_t) len, flags);
+	n = fiberio_send_nowait(fd, buf, (size_t) len, flags);
 	if (n < 0) {
 		int err = php_socket_errno();
 		if (PHP_IS_TRANSIENT_ERROR(err) || err == EINTR) {
@@ -1422,7 +1422,7 @@ static int fiberio_tls_enable(php_stream *stream, fiberio_sock *sock,
 					return -1;
 				}
 
-				r = fiberio_wait(sock, sock->s.socket, events,
+				r = fiberio_wait(stream, sock, FIBERIO_PARK_BOTH, sock->s.socket, events,
 						events == FIBERIO_READABLE ? (POLLIN|POLLPRI) : POLLOUT,
 						has_timeout ? &remaining : NULL);
 
@@ -1552,7 +1552,7 @@ ssize_t fiberio_tls_io(bool read, php_stream *stream, fiberio_sock *sock, char *
 		/* A read can need a write (renegotiation, key update) and a write can
 		 * need a read (post-handshake messages): wait for what SSL asked. */
 		events = err == SSL_ERROR_WANT_WRITE ? FIBERIO_WRITABLE : FIBERIO_READABLE;
-		r = fiberio_wait(sock, sock->s.socket, events,
+		r = fiberio_wait(stream, sock, FIBERIO_PARK_BOTH, sock->s.socket, events,
 				events == FIBERIO_WRITABLE ? (POLLOUT|POLLPRI) : (POLLIN|POLLPRI),
 				has_timeout ? &remaining : NULL);
 

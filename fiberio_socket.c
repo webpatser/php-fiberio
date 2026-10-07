@@ -59,6 +59,10 @@ static ssize_t fiberio_sockop_write(php_stream *stream, const char *buf, size_t 
 		return 0;
 	}
 
+	if (fiberio_stream_busy(sock, FIBERIO_PARK_WRITE)) {
+		return -1;
+	}
+
 	if (fiberio_tls_active(sock)) {
 		return fiberio_tls_io(false, stream, sock, (char *) buf, count);
 	}
@@ -66,7 +70,7 @@ static ssize_t fiberio_sockop_write(php_stream *stream, const char *buf, size_t 
 	ptimeout = sock->s.timeout.tv_sec == -1 ? NULL : &sock->s.timeout;
 
 	for (;;) {
-		didwrite = send(sock->s.socket, buf, count, MSG_DONTWAIT);
+		didwrite = fiberio_send_nowait(sock->s.socket, buf, count, 0);
 
 		if (didwrite > 0) {
 			php_stream_notify_progress_increment(PHP_STREAM_CONTEXT(stream), didwrite, 0);
@@ -85,7 +89,7 @@ static ssize_t fiberio_sockop_write(php_stream *stream, const char *buf, size_t 
 
 			sock->s.timeout_event = false;
 			/* Like stock, every wait gets the full timeout. */
-			r = fiberio_wait(sock, sock->s.socket, FIBERIO_WRITABLE, POLLOUT, ptimeout);
+			r = fiberio_wait(stream, sock, FIBERIO_PARK_WRITE, sock->s.socket, FIBERIO_WRITABLE, POLLOUT, ptimeout);
 
 			if (r == FIBERIO_WAIT_READY) {
 				continue;
@@ -123,6 +127,10 @@ static ssize_t fiberio_sockop_read(php_stream *stream, char *buf, size_t count)
 		return -1;
 	}
 
+	if (fiberio_stream_busy(sock, FIBERIO_PARK_READ)) {
+		return -1;
+	}
+
 	if (fiberio_tls_active(sock)) {
 		return fiberio_tls_io(true, stream, sock, buf, count);
 	}
@@ -154,7 +162,7 @@ static ssize_t fiberio_sockop_read(php_stream *stream, char *buf, size_t count)
 				return -1;
 			}
 
-			r = fiberio_wait(sock, sock->s.socket, FIBERIO_READABLE, PHP_POLLREADABLE, ptimeout);
+			r = fiberio_wait(stream, sock, FIBERIO_PARK_READ, sock->s.socket, FIBERIO_READABLE, PHP_POLLREADABLE, ptimeout);
 
 			if (r == FIBERIO_WAIT_READY) {
 				continue;
@@ -395,6 +403,10 @@ static int fiberio_sockop_set_option(php_stream *stream, int option, int value, 
 		case PHP_STREAM_OPTION_CRYPTO_API:
 			/* Only tcp: stock unix:// streams have no crypto either. */
 			if (stream->ops == &fiberio_tcp_ops) {
+				if (fiberio_stream_busy(sock, FIBERIO_PARK_BOTH)) {
+					((php_stream_xport_crypto_param *) ptrparam)->outputs.returncode = -1;
+					return PHP_STREAM_OPTION_RETURN_OK;
+				}
 				return fiberio_tls_crypto_option(stream, sock, ptrparam);
 			}
 			return PHP_STREAM_OPTION_RETURN_NOTIMPL;
@@ -547,7 +559,7 @@ static inline char *fiberio_parse_ip_address(php_stream_xport_param *xparam, int
 
 /* Non-blocking connect; a pending connect waits through fiberio_wait().
  * Returns 0 (connected, or pending when asynchronous) or -1. */
-static int fiberio_connect_socket(fiberio_sock *sock, php_socket_t fd,
+static int fiberio_connect_socket(php_stream *stream, fiberio_sock *sock, php_socket_t fd,
 		const struct sockaddr *addr, socklen_t addrlen, bool asynchronous,
 		struct timeval *timeout, zend_string **error_string, int *error_code)
 {
@@ -585,7 +597,7 @@ static int fiberio_connect_socket(fiberio_sock *sock, php_socket_t fd,
 		}
 
 		error = 0;
-		switch (fiberio_wait(sock, fd, FIBERIO_WRITABLE, PHP_POLLREADABLE|POLLOUT, timeout)) {
+		switch (fiberio_wait(stream, sock, FIBERIO_PARK_BOTH, fd, FIBERIO_WRITABLE, PHP_POLLREADABLE|POLLOUT, timeout)) {
 			case FIBERIO_WAIT_READY:
 				len = sizeof(error);
 				if (getsockopt(fd, SOL_SOCKET, SO_ERROR, (char *) &error, &len) != 0) {
@@ -624,7 +636,7 @@ static int fiberio_connect_socket(fiberio_sock *sock, php_socket_t fd,
 	return ret;
 }
 
-static php_socket_t fiberio_connect_socket_to_host(fiberio_sock *sock, const char *host, unsigned short port,
+static php_socket_t fiberio_connect_socket_to_host(php_stream *stream, fiberio_sock *sock, const char *host, unsigned short port,
 		bool asynchronous, struct timeval *timeout, zend_string **error_string,
 		int *error_code, const char *bindto, unsigned short bindport, long sockopts)
 {
@@ -732,7 +744,7 @@ static php_socket_t fiberio_connect_socket_to_host(fiberio_sock *sock, const cha
 		}
 #endif
 
-		n = fiberio_connect_socket(sock, fd, sa, socklen, asynchronous,
+		n = fiberio_connect_socket(stream, sock, fd, sa, socklen, asynchronous,
 				timeout ? &working_timeout : NULL, error_string, error_code);
 
 		if (n != -1) {
@@ -783,7 +795,7 @@ static inline int fiberio_tcp_connect(php_stream *stream, fiberio_sock *sock, ph
 
 		fiberio_parse_unix_address(xparam, &unix_addr);
 
-		ret = fiberio_connect_socket(sock, sock->s.socket,
+		ret = fiberio_connect_socket(stream, sock, sock->s.socket,
 				(const struct sockaddr *) &unix_addr,
 				(socklen_t) XtOffsetOf(struct sockaddr_un, sun_path) + xparam->inputs.namelen,
 				asynchronous, xparam->inputs.timeout,
@@ -819,7 +831,7 @@ static inline int fiberio_tcp_connect(php_stream *stream, fiberio_sock *sock, ph
 		sockopts |= STREAM_SOCKOP_TCP_NODELAY;
 	}
 
-	sock->s.socket = fiberio_connect_socket_to_host(sock, host, portno,
+	sock->s.socket = fiberio_connect_socket_to_host(stream, sock, host, portno,
 			asynchronous, xparam->inputs.timeout,
 			xparam->want_errortext ? &xparam->outputs.error_text : NULL,
 			&err, bindto, bindport, sockopts);
@@ -939,6 +951,9 @@ static inline int fiberio_tcp_accept(php_stream *stream, fiberio_sock *sock,
 		clisockdata->persistent = false;
 		clisockdata->tls = NULL;
 		clisockdata->url_name = NULL;
+		clisockdata->parked = FIBERIO_PARK_NONE;
+		clisockdata->park_depth = 0;
+		clisockdata->park_saved_nofclose = false;
 #ifdef __linux__
 		/* O_NONBLOCK is not inherited on Linux */
 		clisockdata->s.is_blocked = true;
@@ -1030,6 +1045,19 @@ php_stream *fiberio_socket_factory(const char *proto, size_t protolen,
 	} else {
 		/* only registered for tcp and unix */
 		return NULL;
+	}
+
+	if (persistent) {
+		/* A persistent stream outlives the request, and with it the hook:
+		 * a later request with the hook off would still run fiberio's ops.
+		 * Hand it to the transport that was registered before enable(). */
+		php_stream_transport_factory saved = ops == &fiberio_tcp_ops
+			? FIBERIO_G(saved_tcp) : FIBERIO_G(saved_unix);
+
+		if (saved != NULL && saved != fiberio_socket_factory) {
+			return saved(proto, protolen, resourcename, resourcenamelen, persistent_id,
+					options, flags, timeout, context STREAMS_REL_CC);
+		}
 	}
 
 	sock = pemalloc(sizeof(fiberio_sock), persistent);
