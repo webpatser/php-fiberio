@@ -33,7 +33,7 @@
 #include "php_network.h"
 #include "php_fiberio.h"
 
-#if !defined(MSG_DONTWAIT) || MSG_DONTWAIT == 0
+#ifndef MSG_DONTWAIT
 # error "php-fiberio needs MSG_DONTWAIT"
 #endif
 
