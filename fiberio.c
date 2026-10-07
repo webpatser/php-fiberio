@@ -356,6 +356,14 @@ static PHP_GINIT_FUNCTION(fiberio)
 PHP_MINIT_FUNCTION(fiberio)
 {
 	register_fiberio_symbols(module_number);
+	fiberio_tls_minit();
+
+	return SUCCESS;
+}
+
+PHP_MSHUTDOWN_FUNCTION(fiberio)
+{
+	fiberio_tls_mshutdown();
 
 	return SUCCESS;
 }
@@ -374,6 +382,12 @@ PHP_MINFO_FUNCTION(fiberio)
 	php_info_print_table_row(2, "version", PHP_FIBERIO_VERSION);
 	php_info_print_table_row(2, "transports", "tcp, unix");
 	php_info_print_table_row(2, "hook active", FIBERIO_G(enabled) ? "yes" : "no");
+	if (fiberio_tls_version() != NULL) {
+		php_info_print_table_row(2, "TLS", fiberio_tls_available() ? "enabled" : "disabled (ext/openssl not loaded)");
+		php_info_print_table_row(2, "OpenSSL library", fiberio_tls_version());
+	} else {
+		php_info_print_table_row(2, "TLS", "not compiled in");
+	}
 	php_info_print_table_end();
 }
 
@@ -390,7 +404,7 @@ zend_module_entry fiberio_module_entry = {
 	"fiberio",
 	ext_functions,
 	PHP_MINIT(fiberio),
-	NULL,                  /* MSHUTDOWN */
+	PHP_MSHUTDOWN(fiberio),
 	NULL,                  /* RINIT */
 	PHP_RSHUTDOWN(fiberio),
 	PHP_MINFO(fiberio),

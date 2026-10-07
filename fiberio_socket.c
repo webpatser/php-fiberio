@@ -59,6 +59,10 @@ static ssize_t fiberio_sockop_write(php_stream *stream, const char *buf, size_t 
 		return 0;
 	}
 
+	if (fiberio_tls_active(sock)) {
+		return fiberio_tls_io(false, stream, sock, (char *) buf, count);
+	}
+
 	ptimeout = sock->s.timeout.tv_sec == -1 ? NULL : &sock->s.timeout;
 
 	for (;;) {
@@ -117,6 +121,10 @@ static ssize_t fiberio_sockop_read(php_stream *stream, char *buf, size_t count)
 
 	if (!sock || sock->s.socket == -1) {
 		return -1;
+	}
+
+	if (fiberio_tls_active(sock)) {
+		return fiberio_tls_io(true, stream, sock, buf, count);
 	}
 
 	if (sock->s.is_blocked
@@ -195,6 +203,14 @@ static int fiberio_sockop_close(php_stream *stream, int close_handle)
 
 	fiberio_waiter_res_release(sock);
 
+	/* close_notify goes out before the descriptor is closed */
+	fiberio_tls_close(stream, sock, close_handle);
+
+	if (sock->url_name) {
+		pefree(sock->url_name, php_stream_is_persistent(stream));
+		sock->url_name = NULL;
+	}
+
 	if (close_handle && sock->s.socket != SOCK_ERR) {
 		closesocket(sock->s.socket);
 		sock->s.socket = SOCK_ERR;
@@ -221,8 +237,14 @@ static int fiberio_sockop_cast(php_stream *stream, int castas, void **ret)
 {
 	fiberio_sock *sock = (fiberio_sock *) stream->abstract;
 
+	int result;
+
 	if (!sock) {
 		return FAILURE;
+	}
+
+	if (fiberio_tls_cast(stream, sock, castas, ret, &result)) {
+		return result;
 	}
 
 	switch (castas) {
@@ -314,6 +336,10 @@ static int fiberio_sockop_set_option(php_stream *stream, int option, int value, 
 				if (sock->s.timeout.tv_sec == -1) {
 					tv.tv_sec = FG(default_socket_timeout);
 					tv.tv_usec = 0;
+				} else if (fiberio_tls_available() && stream->ops == &fiberio_tcp_ops) {
+					/* openssl's tcp transport (the stock one when ext/openssl
+					 * is loaded) uses the connect timeout here */
+					tv = sock->connect_timeout;
 				} else {
 					tv = sock->s.timeout;
 				}
@@ -324,6 +350,8 @@ static int fiberio_sockop_set_option(php_stream *stream, int option, int value, 
 
 			if (sock->s.socket == -1) {
 				alive = 0;
+			} else if (fiberio_tls_active(sock)) {
+				alive = fiberio_tls_alive(stream, sock, &tv);
 			} else if (
 				(value == 0 && !(stream->flags & PHP_STREAM_FLAG_NO_IO))
 				|| php_pollfd_for(sock->s.socket, PHP_POLLREADABLE|POLLPRI, &tv) > 0
@@ -358,13 +386,17 @@ static int fiberio_sockop_set_option(php_stream *stream, int option, int value, 
 			return PHP_STREAM_OPTION_RETURN_OK;
 
 		case PHP_STREAM_OPTION_META_DATA_API:
+			fiberio_tls_meta_data(sock, (zval *) ptrparam);
 			add_assoc_bool((zval *) ptrparam, "timed_out", sock->s.timeout_event);
 			add_assoc_bool((zval *) ptrparam, "blocked", sock->s.is_blocked);
 			add_assoc_bool((zval *) ptrparam, "eof", stream->eof);
 			return PHP_STREAM_OPTION_RETURN_OK;
 
 		case PHP_STREAM_OPTION_CRYPTO_API:
-			/* TLS through fiberio is not implemented yet. */
+			/* Only tcp: stock unix:// streams have no crypto either. */
+			if (stream->ops == &fiberio_tcp_ops) {
+				return fiberio_tls_crypto_option(stream, sock, ptrparam);
+			}
 			return PHP_STREAM_OPTION_RETURN_NOTIMPL;
 
 		case PHP_STREAM_OPTION_XPORT_API:
@@ -905,6 +937,8 @@ static inline int fiberio_tcp_accept(php_stream *stream, fiberio_sock *sock,
 		clisockdata->waiter_res = NULL;
 		clisockdata->waiter_fd = -1;
 		clisockdata->persistent = false;
+		clisockdata->tls = NULL;
+		clisockdata->url_name = NULL;
 #ifdef __linux__
 		/* O_NONBLOCK is not inherited on Linux */
 		clisockdata->s.is_blocked = true;
@@ -1010,6 +1044,15 @@ php_stream *fiberio_socket_factory(const char *proto, size_t protolen,
 	sock->waiter_res = NULL;
 	sock->waiter_fd = -1;
 	sock->persistent = persistent;
+	sock->tls = NULL;
+	sock->url_name = NULL;
+	/* separate timeout for the TLS handshake, as openssl's tcp factory */
+	if (timeout != NULL) {
+		sock->connect_timeout = *timeout;
+	} else {
+		sock->connect_timeout.tv_sec = FG(default_socket_timeout);
+		sock->connect_timeout.tv_usec = 0;
+	}
 
 	stream = php_stream_alloc_rel(ops, sock, persistent_id, "r+");
 
@@ -1018,6 +1061,15 @@ php_stream *fiberio_socket_factory(const char *proto, size_t protolen,
 		return NULL;
 	}
 
+	if (ops == &fiberio_tcp_ops) {
+		sock->url_name = fiberio_tls_url_name(resourcename, resourcenamelen, persistent, context);
+	}
+
 	return stream;
+}
+
+bool fiberio_is_tcp_stream(php_stream *stream)
+{
+	return stream != NULL && stream->ops == &fiberio_tcp_ops;
 }
 /* }}} */

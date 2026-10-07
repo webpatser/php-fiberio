@@ -25,11 +25,19 @@ minor and are called out in the entry.
 - A waiter exception fails the stream operation and stays pending, so it
   is thrown when control returns to PHP (and chained as the previous
   exception of pdo_mysql's `PDOException`).
+- TLS on hooked `tcp://` client streams (`PHP_STREAM_OPTION_CRYPTO_API`):
+  own `SSL_CTX`/`SSL` over a non-blocking socket BIO, handshake, reads and
+  writes wait through the waiter inside a fiber and `poll()` outside. The
+  `ssl` context options, their defaults (peer and peer name verification
+  on, system CA paths, SNI) and the warning texts follow `xp_ssl.c`, so
+  mysqlnd sees the same errors with the hook on and off.
+- `--with-fiberio-openssl[=DIR]`: OpenSSL found with pkg-config, including
+  Homebrew's `openssl@3` on macOS; the extension still builds without it.
 
 ### Notes
 
-- TLS (`PHP_STREAM_OPTION_CRYPTO_API`) is not implemented yet on fiberio
-  streams.
+- Server-side TLS on streams accepted from a hooked listener is not
+  supported.
 - DNS resolution stays a blocking `getaddrinfo()`.
 - `enable()` throws on ZTS builds.
 

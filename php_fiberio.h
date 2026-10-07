@@ -28,6 +28,9 @@ typedef enum {
 	FIBERIO_WAIT_ABORTED,     /* the waiter threw (exception left pending) */
 } fiberio_wait_result;
 
+/* TLS state of a fiberio tcp stream (fiberio_tls.c). */
+typedef struct fiberio_tls fiberio_tls;
+
 /* Per-stream data. The stock php_netstream_data_t comes first so code that
  * peeks at a socket stream's abstract as php_netstream_data_t keeps working. */
 typedef struct {
@@ -41,6 +44,14 @@ typedef struct {
 
 	/* Allocated with pemalloc(persistent). */
 	bool persistent;
+
+	/* TLS: NULL until the crypto API sets it up. */
+	fiberio_tls *tls;
+	/* Host part of the tcp:// address, the default peer name and SNI
+	 * (pemalloc(persistent), NULL for unix:// or without TLS support). */
+	char *url_name;
+	/* The connect timeout, which bounds the TLS handshake (xp_ssl.c). */
+	struct timeval connect_timeout;
 } fiberio_sock;
 
 ZEND_BEGIN_MODULE_GLOBALS(fiberio)
@@ -68,6 +79,22 @@ php_stream *fiberio_socket_factory(const char *proto, size_t protolen,
 		const char *persistent_id, int options, int flags,
 		struct timeval *timeout,
 		php_stream_context *context STREAMS_DC);
+bool fiberio_is_tcp_stream(php_stream *stream);
+
+/* fiberio_tls.c */
+void fiberio_tls_minit(void);
+void fiberio_tls_mshutdown(void);
+const char *fiberio_tls_version(void);
+bool fiberio_tls_available(void);
+bool fiberio_tls_active(const fiberio_sock *sock);
+char *fiberio_tls_url_name(const char *resourcename, size_t resourcenamelen,
+		bool persistent, php_stream_context *context);
+int fiberio_tls_crypto_option(php_stream *stream, fiberio_sock *sock, void *ptrparam);
+ssize_t fiberio_tls_io(bool read, php_stream *stream, fiberio_sock *sock, char *buf, size_t count);
+void fiberio_tls_meta_data(fiberio_sock *sock, zval *meta);
+bool fiberio_tls_alive(php_stream *stream, fiberio_sock *sock, struct timeval *tv);
+bool fiberio_tls_cast(php_stream *stream, fiberio_sock *sock, int castas, void **ret, int *result);
+void fiberio_tls_close(php_stream *stream, fiberio_sock *sock, int close_handle);
 
 #if defined(ZTS) && defined(COMPILE_DL_FIBERIO)
 ZEND_TSRMLS_CACHE_EXTERN()

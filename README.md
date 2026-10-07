@@ -14,9 +14,10 @@ The target is unmodified C clients built on PHP streams, first of all
 of two, and you keep real PDO behaviour: error codes, quoting, fetch modes.
 
 > [!NOTE]
-> v0.x: the API may change. TLS through fiberio is not implemented yet: while
-> the hook is enabled, `stream_socket_enable_crypto()` and mysqlnd's SSL mode
-> fail on `tcp://` streams. `ssl://` and `tls://` are not touched.
+> v0.x: the API may change. TLS on hooked `tcp://` streams (mysqlnd's SSL
+> mode, `stream_socket_enable_crypto()`) runs through fiberio's own
+> non-blocking OpenSSL loop. The `ssl://` and `tls://` transports are not
+> touched and keep blocking.
 
 ## Quickstart
 
@@ -115,6 +116,45 @@ further wait in the same C call chain falls back to `poll()`.
 The stream is not marked as EOF after a waiter exception, so a caller that
 catches it can retry.
 
+## TLS
+
+When a hooked `tcp://` stream enables crypto (pdo_mysql with
+`PDO::MYSQL_ATTR_SSL_*`, mysqli SSL, or `stream_socket_enable_crypto()` as a
+client), fiberio runs the handshake, reads and writes itself with its own
+`SSL_CTX` and `SSL`. The socket is driven through a BIO that never blocks;
+every `SSL_ERROR_WANT_READ` or `WANT_WRITE` goes to the waiter inside a
+fiber and to `poll()` outside one, so a slow TLS server parks the fiber,
+not the process.
+
+- **Same options, same defaults as ext/openssl.** The `ssl` context options
+  follow PHP's `xp_ssl.c`: `verify_peer` and `verify_peer_name` default to
+  true for clients, `cafile`/`capath` fall back to `openssl.cafile` /
+  `openssl.capath` and then to OpenSSL's default CA paths, SNI is sent for
+  the peer name, and the default cipher list is PHP's. Supported:
+  `verify_peer`, `verify_peer_name`, `peer_name`, `allow_self_signed`,
+  `verify_depth`, `peer_fingerprint`, `cafile`, `capath`, `local_cert`,
+  `local_pk`, `passphrase`, `ciphers`, `security_level`, `SNI_enabled`,
+  `disable_compression`, `no_ticket`, `alpn_protocols`,
+  `min_proto_version`, `max_proto_version`, `capture_peer_cert` and
+  `capture_peer_cert_chain`, plus the `crypto_method` of the call.
+- **Same errors.** Warning texts are those of `xp_ssl.c` (`SSL operation
+  failed with code 1. OpenSSL Error messages: ...`, `Peer certificate
+  CN=... did not match expected CN=...`, `Could not verify peer`, ...), so
+  pdo_mysql reports the same `2002` SSL errors with the hook on and off.
+  `stream_get_meta_data()` carries the same `crypto` array.
+- **Timeouts.** The handshake is bounded by the connect timeout, reads and
+  writes by the stream timeout, exactly as in `xp_ssl.c`.
+- **Waits.** Data that OpenSSL already decrypted (`SSL_pending()`) is
+  returned without waiting. A write that needs a read and a read that needs
+  a write (renegotiation, TLS 1.3 key updates and session tickets) wait for
+  the direction OpenSSL asked for.
+- **Close.** `fclose()` sends one `close_notify` (`SSL_shutdown`) without
+  waiting for the peer's, as stock does.
+
+TLS needs OpenSSL at build time and `ext/openssl` loaded at runtime. With
+`ext/openssl` absent, crypto on a fiberio stream reports "not supported",
+exactly like a stock `tcp://` stream without ext/openssl.
+
 ## Behaviour with the hook off
 
 `disable()` writes the saved factory pointers back into the transport
@@ -131,7 +171,13 @@ values, `eof`, `timed_out`, notices, error texts) follows PHP's
 
 ## Limitations
 
-- **TLS** is not implemented yet (see the note above).
+- **TLS server side**: enabling crypto as a server on a stream accepted
+  from a listener opened while the hook was enabled fails with a warning.
+  Open listening sockets before `enable()`, or use `ssl://`.
+- **TLS session resumption** across streams (`stream_socket_enable_crypto()`
+  with a session stream) only works between fiberio streams.
+- **TLS streams** report `tcp_socket/fiberio`, not `tcp_socket/ssl`, as
+  their `stream_type`.
 - **DNS** resolution is still a blocking `getaddrinfo()`.
 - **accept()** on a listening socket opened while enabled blocks like stock.
 - **ZTS**: `enable()` throws on thread-safe builds, because the transport
@@ -155,6 +201,16 @@ phpize
 make
 make test
 ```
+
+OpenSSL (>= 1.1.1) is found with `pkg-config`. On macOS, `configure` also
+looks at Homebrew's keg-only `openssl@3` (`brew --prefix openssl@3`). Use
+`--with-fiberio-openssl=DIR` for another prefix, or
+`--without-fiberio-openssl` to build without TLS. When OpenSSL is not found,
+the build continues without TLS and `configure` prints a warning; `php
+--ri fiberio` shows whether TLS is compiled in.
+
+Linux needs the OpenSSL headers (`libssl-dev` on Debian and Ubuntu,
+`openssl-devel` on Fedora) and `pkg-config`.
 
 `make test` runs the phpt suite in `tests/`. CI also runs it under ASan +
 UBSan and under Valgrind.
