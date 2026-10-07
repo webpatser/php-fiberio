@@ -1,0 +1,30 @@
+{
+    "name": "webpatser/php-fiberio",
+    "description": "PHP extension that makes the tcp:// and unix:// stream transports fiber-aware, so blocking clients such as pdo_mysql suspend the current fiber instead of the whole process.",
+    "type": "php-ext",
+    "license": "MIT",
+    "php-ext": {
+        "extension-name": "fiberio",
+        "configure-options": [
+            {
+                "name": "enable-fiberio",
+                "needs-value": false,
+                "description": "Enable the fiberio extension"
+            }
+        ]
+    },
+    "require": {
+        "php": "^8.5"
+    },
+    "suggest": {
+        "revolt/event-loop": "Needed for FiberIo\\RevoltWaiter, the ready-made waiter"
+    },
+    "autoload": {
+        "psr-4": {
+            "FiberIo\\": "src/"
+        }
+    },
+    "config": {
+        "sort-packages": true
+    }
+}

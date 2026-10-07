@@ -1,0 +1,137 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build-test:
+    name: PHP ${{ matrix.php }} on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        php: ['8.5']
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup PHP ${{ matrix.php }}
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ matrix.php }}
+          tools: phpize
+          coverage: none
+
+      - name: phpize
+        run: phpize
+
+      - name: configure
+        run: ./configure --enable-fiberio
+
+      - name: make
+        run: make
+
+      - name: make test
+        run: make test TESTS="--show-diff tests/"
+        env:
+          NO_INTERACTION: "1"
+          REPORT_EXIT_STATUS: "1"
+
+  zts:
+    name: PHP 8.5 ZTS on ubuntu-24.04 (build + load)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup PHP 8.5 ZTS
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.5'
+          tools: phpize
+          coverage: none
+        env:
+          phpts: ts
+
+      - name: verify ZTS build
+        run: php -i | grep "Thread Safety"
+
+      - name: phpize + configure + make
+        run: phpize && ./configure --enable-fiberio && make
+
+      # enable() refuses ZTS (the transport registry is process wide), so the
+      # hook tests skip; this job proves the extension builds and loads.
+      - name: make test
+        run: make test TESTS="--show-diff tests/"
+        env:
+          NO_INTERACTION: "1"
+          REPORT_EXIT_STATUS: "1"
+
+  valgrind:
+    name: Valgrind (PHP 8.5 on ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup PHP 8.5
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.5'
+          tools: phpize
+          coverage: none
+
+      - name: install Valgrind
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq valgrind
+
+      - name: phpize + configure + make
+        run: phpize && ./configure --enable-fiberio && make
+
+      - name: make test under Valgrind (memcheck)
+        run: USE_ZEND_ALLOC=0 make test TESTS="-m tests/"
+        env:
+          NO_INTERACTION: "1"
+          REPORT_EXIT_STATUS: "1"
+
+  asan:
+    name: ASan + UBSan (PHP 8.5 on ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    env:
+      NO_INTERACTION: "1"
+      REPORT_EXIT_STATUS: "1"
+      USE_ZEND_ALLOC: "0"
+      ASAN_OPTIONS: detect_leaks=0:halt_on_error=1
+      UBSAN_OPTIONS: print_stacktrace=1
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup PHP 8.5
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.5'
+          tools: phpize
+          coverage: none
+
+      - name: phpize + configure + make (sanitizers on)
+        run: |
+          phpize
+          CFLAGS="-fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer -g" \
+            LDFLAGS="-fsanitize=address,undefined" \
+            ./configure --enable-fiberio
+          make
+
+      - name: create sanitizer PHP wrapper
+        run: |
+          mkdir -p .ci
+          cat > .ci/php-asan <<EOF
+          #!/bin/sh
+          exec env LD_PRELOAD=$(gcc -print-file-name=libasan.so) ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 UBSAN_OPTIONS=print_stacktrace=1 USE_ZEND_ALLOC=0 $(command -v php) "\$@"
+          EOF
+          chmod +x .ci/php-asan
+          cat .ci/php-asan
+
+      - name: make test under ASan + UBSan
+        run: make test PHP_EXECUTABLE="$PWD/.ci/php-asan" TESTS="--show-diff tests/"
