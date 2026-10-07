@@ -9,8 +9,6 @@ on:
 
 jobs:
   build-test:
-    # TODO(F3 case 2): add the TLS pdo_mysql phpt (mysql:8 auto-generated certs,
-    # PDO::MYSQL_ATTR_SSL_CA with and without verify_server_cert) once fiberio TLS lands.
     name: PHP ${{ matrix.php }} on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     services:
@@ -64,6 +62,14 @@ jobs:
           extensions: pdo_mysql, pcntl
           coverage: none
 
+      - name: install OpenSSL headers (fiberio TLS)
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq libssl-dev pkg-config
+
+      - name: copy the mysql service CA for the TLS verify test
+        run: |
+          docker cp "${{ job.services.mysql.id }}:/var/lib/mysql/ca.pem" "$RUNNER_TEMP/mysql-ca.pem"
+          echo "FIBERIO_MYSQL_SSL_CA=$RUNNER_TEMP/mysql-ca.pem" >> "$GITHUB_ENV"
+
       - name: start preinstalled MySQL for the unix socket test
         run: sudo systemctl start mysql.service || echo "no preinstalled MySQL, 130 will skip"
 
@@ -78,6 +84,11 @@ jobs:
 
       # make test points extension_dir at modules/; link the system's shared
       # extensions (pdo_mysql, pcntl, ...) there so the copied ini still loads them.
+      - name: require TLS in the build
+        run: |
+          php -n -d extension=modules/fiberio.so --ri fiberio
+          php -n -d extension=modules/fiberio.so --ri fiberio | grep -q '^TLS => enabled$'
+
       - name: link shared extensions into modules/
         run: |
           for so in "$(php -r 'echo ini_get("extension_dir");')"/*.so; do
@@ -115,6 +126,11 @@ jobs:
       - name: phpize + configure + make
         run: phpize && ./configure --enable-fiberio && make
 
+      - name: require TLS in the build
+        run: |
+          php -n -d extension=modules/fiberio.so --ri fiberio
+          php -n -d extension=modules/fiberio.so --ri fiberio | grep -q '^TLS => enabled$'
+
       - name: make test
         run: make test TESTS="--show-diff tests/"
         env:
@@ -135,6 +151,9 @@ jobs:
           coverage: none
         env:
           phpts: ts
+
+      - name: install OpenSSL headers (fiberio TLS)
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq libssl-dev pkg-config
 
       - name: verify ZTS build
         run: php -i | grep "Thread Safety"
@@ -198,14 +217,24 @@ jobs:
           extensions: pdo_mysql, pcntl
           coverage: none
 
-      - name: install Valgrind
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq valgrind
+      - name: install Valgrind and OpenSSL headers
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq valgrind libssl-dev pkg-config
 
       - name: phpize + configure + make
         run: phpize && ./configure --enable-fiberio && make
 
       # make test points extension_dir at modules/; link the system's shared
       # extensions (pdo_mysql, pcntl, ...) there so the copied ini still loads them.
+      - name: require TLS in the build
+        run: |
+          php -n -d extension=modules/fiberio.so --ri fiberio
+          php -n -d extension=modules/fiberio.so --ri fiberio | grep -q '^TLS => enabled$'
+
+      - name: copy the mysql service CA for the TLS verify test
+        run: |
+          docker cp "${{ job.services.mysql.id }}:/var/lib/mysql/ca.pem" "$RUNNER_TEMP/mysql-ca.pem"
+          echo "FIBERIO_MYSQL_SSL_CA=$RUNNER_TEMP/mysql-ca.pem" >> "$GITHUB_ENV"
+
       - name: link shared extensions into modules/
         run: |
           for so in "$(php -r 'echo ini_get("extension_dir");')"/*.so; do
@@ -274,6 +303,9 @@ jobs:
           extensions: pdo_mysql, pcntl
           coverage: none
 
+      - name: install OpenSSL headers (fiberio TLS)
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq libssl-dev pkg-config
+
       - name: phpize + configure + make (sanitizers on)
         run: |
           phpize
@@ -284,6 +316,11 @@ jobs:
 
       # make test points extension_dir at modules/; link the system's shared
       # extensions (pdo_mysql, pcntl, ...) there so the copied ini still loads them.
+      - name: copy the mysql service CA for the TLS verify test
+        run: |
+          docker cp "${{ job.services.mysql.id }}:/var/lib/mysql/ca.pem" "$RUNNER_TEMP/mysql-ca.pem"
+          echo "FIBERIO_MYSQL_SSL_CA=$RUNNER_TEMP/mysql-ca.pem" >> "$GITHUB_ENV"
+
       - name: link shared extensions into modules/
         run: |
           for so in "$(php -r 'echo ini_get("extension_dir");')"/*.so; do

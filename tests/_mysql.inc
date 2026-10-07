@@ -383,3 +383,105 @@ function fiberio_waiter_throws(string $server): array
 
     return $result;
 }
+
+/*
+ * Case 2: pdo_mysql over TLS. FIBERIO_MYSQL_SSL_CA points at the CA that
+ * signed the server certificate (mysql:8 writes it to /var/lib/mysql/ca.pem);
+ * the verify-against-the-server-CA test skips without it.
+ */
+
+/** SKIPIF body for the TLS cases. */
+function fiberio_mysql_tls_skipif(string $server, bool $needServerCa = false): void
+{
+    if (!extension_loaded('openssl')) {
+        die('skip ext/openssl not loaded');
+    }
+    ob_start();
+    phpinfo(INFO_MODULES);
+    if (!preg_match('/^TLS => enabled$/m', (string) ob_get_clean())) {
+        die('skip fiberio built without TLS');
+    }
+    if ($needServerCa && !is_file((string) getenv('FIBERIO_MYSQL_SSL_CA'))) {
+        die('skip FIBERIO_MYSQL_SSL_CA does not name the server CA file');
+    }
+    fiberio_mysql_skipif($server);
+    try {
+        $pdo = fiberio_pdo($server, fiberio_tls_options(false));
+        if (fiberio_ssl_cipher($pdo) === '') {
+            die("skip $server does not negotiate TLS");
+        }
+    } catch (Throwable $e) {
+        die("skip $server has no TLS: " . $e->getMessage());
+    }
+}
+
+/** An unrelated self-signed CA, as a valid PEM for PDO's SSL_CA. */
+function fiberio_unrelated_ca(): string
+{
+    require_once __DIR__ . '/inc/tls.inc';
+
+    return tls_make_cert()[1];
+}
+
+function fiberio_tls_options(bool $verify, ?string $ca = null): array
+{
+    return [
+        Pdo\Mysql::ATTR_SSL_CA => $ca ?? fiberio_unrelated_ca(),
+        Pdo\Mysql::ATTR_SSL_VERIFY_SERVER_CERT => $verify,
+    ];
+}
+
+function fiberio_ssl_cipher(PDO $pdo): string
+{
+    return (string) $pdo->query("SHOW SESSION STATUS LIKE 'Ssl_cipher'")->fetch(PDO::FETCH_NUM)[1];
+}
+
+/**
+ * Two fibers, each on its own TLS connection (connect included), run
+ * SELECT SLEEP(1). Returns [wall time, ciphers, waiter calls].
+ */
+function fiberio_tls_sleep_pair(string $server, bool $hook): array
+{
+    if ($hook) {
+        FiberIo\enable(TestLoop::waiter(...));
+    }
+    $calls = TestLoop::$calls;
+    $ciphers = [];
+    $start = microtime(true);
+    $fibers = [];
+    foreach ([0, 1] as $i) {
+        $fibers[] = new Fiber(function () use ($i, $server, &$ciphers): void {
+            $pdo = fiberio_pdo($server, fiberio_tls_options(false));
+            $ciphers[$i] = fiberio_ssl_cipher($pdo);
+            $pdo->query('SELECT SLEEP(1)')->fetchColumn();
+        });
+    }
+    TestLoop::run($fibers, 15.0);
+    $elapsed = microtime(true) - $start;
+    if ($hook) {
+        FiberIo\disable();
+    }
+    ksort($ciphers);
+
+    return [$elapsed, $ciphers, TestLoop::$calls - $calls];
+}
+
+/** Connects with verify_server_cert=true and $ca; returns what happened. */
+function fiberio_tls_verify(string $server, bool $hook, string $ca): array
+{
+    if ($hook) {
+        FiberIo\enable(TestLoop::waiter(...));
+    }
+    $result = null;
+    $fiber = new Fiber(function () use ($server, $ca, &$result): void {
+        $result = fiberio_capture(function () use ($server, $ca): void {
+            fiberio_ssl_cipher(fiberio_pdo($server, fiberio_tls_options(true, $ca)));
+        });
+    });
+    TestLoop::run([$fiber], 15.0);
+    if ($hook) {
+        FiberIo\disable();
+    }
+
+    return $result;
+}
