@@ -120,6 +120,9 @@ php_stream *fiberio_socket_factory(const char *proto, size_t protolen,
 		php_stream_context *context STREAMS_DC);
 bool fiberio_is_tcp_stream(php_stream *stream);
 
+/* fiberio_sleep.c */
+void fiberio_sleep_minit(void);
+
 /* fiberio_tls.c */
 void fiberio_tls_minit(void);
 void fiberio_tls_mshutdown(void);

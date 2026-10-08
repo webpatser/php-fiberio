@@ -566,6 +566,7 @@ PHP_MINIT_FUNCTION(fiberio)
 {
 	register_fiberio_symbols(module_number);
 	fiberio_tls_minit();
+	fiberio_sleep_minit();
 
 	return SUCCESS;
 }
