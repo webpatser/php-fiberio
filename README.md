@@ -218,10 +218,11 @@ Details:
 
 Deviations from stock, all only while the hook is active in a fiber:
 
-- `gethostbyname()`/`gethostbynamel()` use `getaddrinfo()` for IPv4 instead
-  of `gethostbyname(3)`: same name service, but `gethostbynamel()` lists
-  each address once, in `getaddrinfo()` order. Failure return values are
-  the stock ones.
+- `gethostbyname()`/`gethostbynamel()` match stock on Linux (the helper
+  thread uses `gethostbyname_r()`, so order and duplicates are identical).
+  On other platforms they use `getaddrinfo(AF_INET)`: same name service,
+  but `gethostbynamel()` lists each address once (as macOS stock does).
+  Failure return values are the stock ones.
 - `dns_get_record()`, `checkdnsrr()` and `getmxrr()` are not hooked, see
   Limitations.
 

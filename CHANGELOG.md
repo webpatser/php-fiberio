@@ -70,9 +70,10 @@ minor and are called out in the entry.
   after that the rest is slept blocking instead of spinning the CPU.
 - The descriptors handed to the waiter are duplicated with `FD_CLOEXEC`
   (`F_DUPFD_CLOEXEC`), so child processes do not inherit them.
-- Documented deviations from stock with the hook on: `gethostbynamel()`
-  lists each IPv4 address once, in `getaddrinfo()` order (stock uses
-  `gethostbyname(3)` order); time spent in a lookup is deducted from the
+- Documented deviations from stock with the hook on: on
+  non-Linux platforms `gethostbynamel()` lists each IPv4 address once
+  (`getaddrinfo()`, as macOS stock does; on Linux it uses
+  `gethostbyname_r()` and matches stock exactly); time spent in a lookup is deducted from the
   connect timeout, and a lookup that eats it fails with the stock
   `getaddrinfo for ... failed` timeout text; when the waiter throws during
   a TLS handshake the exception is thrown and the `Failed to enable crypto`
