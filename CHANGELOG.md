@@ -5,30 +5,64 @@ All notable changes to this project go here. Format follows
 once the project hits 1.0; until then, breaking changes can land in any 0.x
 minor and are called out in the entry.
 
-## [Unreleased]
+## [0.2.0] - 2026-10-08
 
 ### Added
 
 - `FiberIo\enable(callable $waiter, int $hooks = FiberIo\HOOK_DEFAULT)` and
   the `FiberIo\HOOK_SLEEP`, `FiberIo\HOOK_DNS`, `FiberIo\HOOK_SSL`,
   `FiberIo\HOOK_ALL` and `FiberIo\HOOK_DEFAULT` bits selecting the optional
-  hooks. `HOOK_DEFAULT` is `HOOK_DNS | HOOK_SSL`: the sleep hook is opt-in,
-  pass `HOOK_ALL` (or include `HOOK_SLEEP`) to enable it.
-- `sleep()`, `usleep()`, `time_nanosleep()` and `time_sleep_until()` (float
-  or int timestamp) park the fiber with `HOOK_SLEEP`. The handlers are put
-  back at module shutdown when still ours.
+  hooks. `HOOK_DEFAULT` is `HOOK_DNS | HOOK_SSL`: the sleep hook is opt-in
+  because it adds timer calls to the waiter (see Changed); pass `HOOK_ALL`
+  (or include `HOOK_SLEEP`) to enable it.
+- Sleep hook (`HOOK_SLEEP`): `sleep()`, `usleep()`, `time_nanosleep()` and
+  `time_sleep_until()` (float or int timestamp) park the fiber through the
+  waiter instead of blocking the process. Return values after an early wake
+  are the stock EINTR ones. Arguments that stock would reject or coerce
+  (`sleep(-1)` ValueError, strings, floats for `sleep()`) go to the original
+  handler, so errors and warnings are unchanged. The handlers are installed
+  once at module startup (opcache's JIT may call them directly) and put back
+  at module shutdown when still ours.
+- DNS hook (`HOOK_DNS`): inside a fiber, `gethostbyname()`,
+  `gethostbynamel()` and the lookup of a `tcp://` (and `ssl://`/`tls://`)
+  connect run `getaddrinfo()` in a detached helper thread while the fiber
+  parks on a pipe through the waiter. The system resolver semantics stay
+  (`/etc/hosts`, nsswitch, the macOS resolver). At most 64 lookups are in
+  flight; beyond that, and for numeric hosts, without a waiter or outside a
+  fiber, the stock blocking path runs. A forked child (pcntl) wakes fibers
+  that were parked on a lookup and falls back to blocking for those. The
+  helper threads never call PHP APIs. Module shutdown waits up to 2 s for
+  running lookups. After the first threaded lookup the shared object stays
+  loaded until the process exits, so a helper thread never runs unmapped
+  code.
+- `ssl://`, `tls://` and `tlsv1.0` to `tlsv1.3://` client transports
+  (`HOOK_SSL`): connect, handshake, reads and writes park the fiber, using
+  the same TLS engine as `stream_socket_enable_crypto()` on `tcp://`. The
+  protocol maps to the crypto method as in `xp_ssl.c` (`ssl` any,
+  `tls` TLS, `tlsv1.x` exact), and a failed handshake reports the
+  `Failed to enable crypto` warning and the OpenSSL errors of stock.
+  Persistent `ssl://` streams and server streams (`ssl://` listeners) are
+  handed to the stock transport. Hooked streams report `tcp_socket/fiberio`
+  as `stream_type`.
+- `php --ri fiberio` rows for `transports`, `sleep` and `DNS`; a build with
+  `-DFIBERIO_TEST_DNS_DELAY_MS=N` makes every helper thread lookup sleep N
+  ms first (used by CI to prove other fibers run during a lookup) and adds
+  a `DNS test delay (ms)` row.
 
 ### Changed
 
-- Waiter contract: besides socket waits, the waiter can now be called for a
-  timer as `$waiter(null, 0, float $timeout)`. It must return false once the
-  timeout elapsed and true when woken early. Waiters that type the first
-  parameter as a non-nullable resource, or that pass it to an event loop
-  unconditionally, need updating before they opt into `HOOK_SLEEP`;
-  `FiberIo\RevoltWaiter` already handles it. Timer calls only happen with
-  `HOOK_SLEEP`, which `enable($waiter)` without `$hooks` leaves off, so a
-  v0.1 call site keeps working unchanged. fledge-fiber passes `$hooks`
-  explicitly.
+- Waiter contract: besides socket waits, the waiter is called for a timer as
+  `$waiter(null, 0, float $timeout)`. It must return false once the timeout
+  elapsed and true when woken early. Breaking for v0.1 waiters: one that
+  types the first parameter as a non-nullable resource, or hands it to an
+  event loop or `stream_get_meta_data()` unconditionally, throws a TypeError
+  on a timer call. Only `HOOK_SLEEP` produces timer calls (the DNS hook
+  waits on a real stream). `FiberIo\RevoltWaiter` already handles it. Because
+  `enable($waiter)` without `$hooks` leaves `HOOK_SLEEP` off, a v0.1 call
+  site keeps working unchanged; fledge-fiber passes `$hooks` explicitly.
+- `enable()` now also swaps the `ssl`, `tls` and `tlsv1.x` transport
+  factories (when registered and TLS is available) and `disable()` restores
+  them.
 - Deadlines (stream timeouts, connect timeouts, sleeps) run on
   `CLOCK_MONOTONIC`, so a wall clock step neither cuts a wait short nor
   stretches it. `time_sleep_until()` still targets wall clock time.
@@ -36,12 +70,27 @@ minor and are called out in the entry.
   after that the rest is slept blocking instead of spinning the CPU.
 - The descriptors handed to the waiter are duplicated with `FD_CLOEXEC`
   (`F_DUPFD_CLOEXEC`), so child processes do not inherit them.
+- Documented deviations from stock with the hook on: `gethostbynamel()`
+  lists each IPv4 address once, in `getaddrinfo()` order (stock uses
+  `gethostbyname(3)` order); time spent in a lookup is deducted from the
+  connect timeout, and a lookup that eats it fails with the stock
+  `getaddrinfo for ... failed` timeout text; when the waiter throws during
+  a TLS handshake the exception is thrown and the `Failed to enable crypto`
+  warning is omitted.
 
 ### Fixed
 
 - A repeated `enable()` no longer overwrites the saved original transport
   factory when another extension replaced fiberio's in between, so
   `disable()` restores the true original.
+- DNS lookups work for non-blocking connects (`STREAM_CLIENT_ASYNC_CONNECT`)
+  and zero connect timeouts, and survive `fork()` with lookups in flight.
+
+### Known limitations
+
+- `dns_get_record()`, `checkdnsrr()` and `getmxrr()` still block.
+- curl (`ext/curl`) is not hooked.
+- `enable()` throws on ZTS builds.
 
 ## [0.1.0] - 2026-10-08
 
@@ -93,7 +142,7 @@ minor and are called out in the entry.
 - DNS resolution stays a blocking `getaddrinfo()`.
 - `enable()` throws on ZTS builds.
 
-[Unreleased]: https://github.com/webpatser/php-fiberio/compare/v0.1.0...HEAD
+[0.2.0]: https://github.com/webpatser/php-fiberio/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/webpatser/php-fiberio/releases/tag/v0.1.0
 
 [kac]: https://keepachangelog.com/en/1.1.0/

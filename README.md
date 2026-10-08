@@ -4,12 +4,13 @@
 ![PHP 8.5](https://img.shields.io/badge/PHP-8.5-777BB4?logo=php&logoColor=white)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-A PHP extension that makes stock `pdo_mysql` and other `tcp://`, `unix://`
-and TLS stream I/O fiber-aware. When a socket read, write or connect would
-block inside a Fiber, fiberio hands the wait to a userland waiter (typically
-the Revolt event loop) and suspends the fiber instead of blocking the
-process. Other fibers keep running. Outside a fiber nothing changes: the
-socket blocks in `poll()` exactly as before.
+A PHP extension that makes stock `pdo_mysql` and other `tcp://`, `unix://`,
+`ssl://` and TLS stream I/O fiber-aware. When a socket read, write or
+connect would block inside a Fiber, fiberio hands the wait to a userland
+waiter (typically the Revolt event loop) and suspends the fiber instead of
+blocking the process. Optional hooks do the same for `sleep()` and friends
+and for DNS lookups. Other fibers keep running. Outside a fiber nothing
+changes: the socket blocks in `poll()` exactly as before.
 
 The target is unmodified C clients built on PHP streams, first of all
 `pdo_mysql` through mysqlnd. With fiberio enabled, two fibers each running
@@ -18,9 +19,9 @@ of two, and you keep real PDO behaviour: error codes, quoting, fetch modes.
 
 > [!NOTE]
 > v0.x: the API may change. TLS on hooked `tcp://` streams (mysqlnd's SSL
-> mode, `stream_socket_enable_crypto()`) runs through fiberio's own
-> non-blocking OpenSSL loop. The `ssl://` and `tls://` transports are not
-> touched and keep blocking.
+> mode, `stream_socket_enable_crypto()`) and on the `ssl://`, `tls://` and
+> `tlsv1.x://` client transports runs through fiberio's own non-blocking
+> OpenSSL loop.
 
 ## Requirements
 
@@ -71,6 +72,8 @@ EventLoop::run(); // about 1 s, not 2 s
 `FiberIo\RevoltWaiter` lives in `src/` and autoloads as `FiberIo\` through
 Composer; it needs `revolt/event-loop`.
 
+`enable()` takes an optional `$hooks` bitmask, see [Hooks](#hooks).
+
 Loading the extension does nothing by itself: the hook is inert until
 `FiberIo\enable()` is called, so other applications on the same PHP are not
 affected.
@@ -83,14 +86,21 @@ namespace FiberIo;
 const READABLE = 1;
 const WRITABLE = 2;
 
-function enable(callable $waiter): void;
+const HOOK_SLEEP = 1;
+const HOOK_DNS = 2;
+const HOOK_SSL = 4;
+const HOOK_ALL = 7;
+const HOOK_DEFAULT = 6; // HOOK_DNS | HOOK_SSL
+
+function enable(callable $waiter, int $hooks = HOOK_DEFAULT): void;
 function disable(): void;
 function enabled(): bool;
 ```
 
-- `enable($waiter)` swaps the `tcp` and `unix` transport factories for
-  fiberio's and stores the waiter. Calling it again only replaces the
-  waiter.
+- `enable($waiter, $hooks)` swaps the `tcp` and `unix` transport factories
+  (and, with `HOOK_SSL`, the `ssl`, `tls` and `tlsv1.x` ones) for fiberio's
+  and stores the waiter and the hook mask. Calling it again only replaces
+  the waiter and the mask.
 - `disable()` puts the previous factories back (openssl's `tcp` factory
   when openssl is loaded). It also runs automatically at request shutdown.
   Streams opened while enabled keep working; they block in `poll()` from
@@ -100,7 +110,7 @@ function enabled(): bool;
 ### The waiter
 
 ```php
-function (resource $stream, int $events, ?float $timeout): bool
+function (?resource $stream, int $events, ?float $timeout): bool
 ```
 
 - `$stream` is a stream resource wrapping a `dup()` of the socket. It exists
@@ -114,12 +124,124 @@ function (resource $stream, int $events, ?float $timeout): bool
 - Return `true` once the stream is ready, `false` when the timeout expired.
   fiberio then turns the timeout into a failed operation with `timed_out`
   set, exactly as stock PHP does.
+- **Timer calls (v0.2).** With `HOOK_SLEEP` the waiter is also called as
+  `$waiter(null, 0, float $timeout)` to wait for a pure delay: there is no
+  stream and no event to watch. Return `false` once the timeout elapsed and
+  `true` when the fiber was woken early; fiberio then returns the stock
+  interrupted values and loops on short returns. A v0.1 waiter that types
+  `$stream` as a non-nullable resource, or passes it to an event loop or
+  `stream_get_meta_data()` unconditionally, throws a TypeError on a timer
+  call and must be updated before it opts into `HOOK_SLEEP`.
+  `FiberIo\RevoltWaiter` handles it. Without `HOOK_SLEEP` the waiter never
+  sees a null stream, so v0.1 waiters keep working.
 
 Any callable works: a Closure, an invokable object, `'Class::method'`, or
 `[$this, 'privateMethod']` from inside the class. `enable()` turns it into
 a Closure in the caller's scope and resolves it once, so a wait costs no
 callable lookup. The waiter (and the object it is bound to) is held until
 `disable()` or the end of the request.
+
+## Hooks
+
+The second argument of `enable()` selects what is hooked besides `tcp://`
+and `unix://`:
+
+| Constant | Value | Hooks |
+|---|---|---|
+| `HOOK_SLEEP` | 1 | `sleep()`, `usleep()`, `time_nanosleep()`, `time_sleep_until()` |
+| `HOOK_DNS` | 2 | `gethostbyname()`, `gethostbynamel()` and the lookup in `tcp://`, `ssl://`, `tls://` connects |
+| `HOOK_SSL` | 4 | `ssl://`, `tls://`, `tlsv1.0` to `tlsv1.3://` client streams |
+| `HOOK_ALL` | 7 | all of the above |
+| `HOOK_DEFAULT` | 6 | `HOOK_DNS \| HOOK_SSL` |
+
+`enable($waiter)` uses `HOOK_DEFAULT`. The sleep hook is opt-in because it
+is the only one that calls the waiter without a stream (see the timer
+calls above), so a v0.1 waiter would break on it. Pass `HOOK_ALL` once your
+waiter handles `null`. Every hook falls back to the stock behaviour outside
+a fiber, when the waiter cannot be called (see
+[When the waiter is called](#when-the-waiter-is-called)) and when its bit is
+off.
+
+### Sleep (`HOOK_SLEEP`)
+
+Inside a fiber, `sleep()`, `usleep()`, `time_nanosleep()` and
+`time_sleep_until()` (float or int timestamp) park the fiber through the
+waiter instead of blocking the process, so two fibers sleeping one second
+each finish together. Stock parity:
+
+- Arguments stock would reject or coerce (negative values, strings, floats
+  for `sleep()`, zero) go to the original handler, so `ValueError`s,
+  warnings and deprecations are the stock ones.
+- A wake before the deadline returns what stock returns on `EINTR`:
+  `sleep()` the remaining seconds rounded up, `time_nanosleep()` the
+  `seconds`/`nanoseconds` array, `time_sleep_until()` keeps waiting like
+  stock's retry loop.
+- Deadlines run on the monotonic clock, so a wall clock step does not
+  change how long a sleep takes. `time_sleep_until()` still targets wall
+  clock time.
+- A waiter that keeps returning early is retried once; the rest is then
+  slept blocking instead of spinning.
+- A throwing waiter leaves its exception pending, as everywhere else.
+
+The handlers are installed once at module startup, because opcache's JIT may
+call an internal function's handler directly, and put back at module
+shutdown. While `HOOK_SLEEP` is off they pass straight to the stock handler.
+
+### DNS (`HOOK_DNS`)
+
+Inside a fiber, a host name lookup runs `getaddrinfo()` in a detached helper
+thread and the fiber parks on a pipe the thread writes to when it is done.
+That keeps the system resolver semantics (`/etc/hosts`, nsswitch, the macOS
+resolver). It covers:
+
+- `gethostbyname()` and `gethostbynamel()`;
+- the lookup in `tcp://`, `ssl://` and `tls://` connects, including
+  `STREAM_CLIENT_ASYNC_CONNECT`.
+
+Details:
+
+- The helper thread only calls `getaddrinfo()`, `malloc`/`free`, `write` and
+  `close`; it never touches PHP.
+- At most 64 lookups are in flight. Beyond that, and for numeric hosts, with
+  no waiter or outside a fiber, the lookup blocks as in stock PHP.
+- The time a lookup takes is deducted from the connect timeout. A lookup
+  that uses it up fails with the stock `getaddrinfo for ... failed` error.
+- A fiber that gives up (timeout, throwing waiter, destroyed fiber) does not
+  wait for the thread; the thread frees its own result later.
+- `fork()` (`pcntl_fork()`): the child has no helper threads, so fibers that
+  were parked on a lookup there are woken and the lookup falls back to
+  blocking; new lookups in the child start new threads.
+- Module shutdown waits up to 2 s for running lookups.
+- After the first threaded lookup the extension's shared object stays
+  loaded until the process exits (PHP's `dlclose()` leaves it mapped), so a
+  late helper thread never runs unmapped code.
+
+Deviations from stock, all only while the hook is active in a fiber:
+
+- `gethostbyname()`/`gethostbynamel()` use `getaddrinfo()` for IPv4 instead
+  of `gethostbyname(3)`: same name service, but `gethostbynamel()` lists
+  each address once, in `getaddrinfo()` order. Failure return values are
+  the stock ones.
+- `dns_get_record()`, `checkdnsrr()` and `getmxrr()` are not hooked, see
+  Limitations.
+
+### ssl:// and tls:// (`HOOK_SSL`)
+
+With `HOOK_SSL` (and `ext/openssl` loaded and OpenSSL compiled in), the
+client transports `ssl://`, `tls://` and `tlsv1.0://` to `tlsv1.3://` are
+fiber-aware: connect, handshake, reads and writes park the fiber and use
+the [TLS](#tls) engine below. The protocol selects the crypto method like
+`xp_ssl.c` does (`ssl` any client version, `tls` TLS client, `tlsv1.x`
+exactly that version), SNI, `connect_timeout` and the `ssl` context options
+are the same as for `tcp://` plus `stream_socket_enable_crypto()`. A failed
+handshake reports the stock `Failed to enable crypto` warning and the
+OpenSSL errors; if the waiter throws during the handshake its exception is
+thrown and the warning is left out.
+
+Persistent streams (`pfsockopen("ssl://...")`) and server streams
+(`stream_socket_server("ssl://...")`) are handed to the stock transport.
+Hooked streams report `tcp_socket/fiberio` as `stream_type`, not
+`tcp_socket/ssl`.
 
 ## One operation per stream at a time
 
@@ -242,9 +364,14 @@ values, `eof`, `timed_out`, notices, error texts) follows PHP's
   is captured.
 - **TLS session resumption** across streams (`stream_socket_enable_crypto()`
   with a session stream) only works between fiberio streams.
-- **TLS streams** report `tcp_socket/fiberio`, not `tcp_socket/ssl`, as
-  their `stream_type`.
-- **DNS** resolution is still a blocking `getaddrinfo()`.
+- **TLS streams** (including `ssl://` and `tls://`) report
+  `tcp_socket/fiberio`, not `tcp_socket/ssl`, as their `stream_type`.
+- **DNS**: `dns_get_record()`, `checkdnsrr()` and `getmxrr()` still block
+  (they query the resolver directly, not through `getaddrinfo()`).
+- **curl** (`ext/curl`) is not hooked: it does its own I/O and name
+  resolution.
+- **Server-side `ssl://`** listeners and persistent `ssl://` streams use the
+  stock transport.
 - **accept()** on a listening socket opened while enabled blocks like stock.
 - **v0.x and NTS only**: the API may change before 1.0. `enable()` throws on
   thread-safe builds, because the transport registry is process wide.
@@ -255,6 +382,20 @@ values, `eof`, `timed_out`, notices, error texts) follows PHP's
   a PDO or mysqli object in one fiber while another fiber is parked in a
   query on it is not supported. Give every fiber its own connection.
 - **udp://** and **udg://** are not hooked.
+
+## php --ri fiberio
+
+`php --ri fiberio` (the MINFO output) shows:
+
+| Row | Meaning |
+|---|---|
+| `version` | extension version |
+| `transports` | `tcp, unix` plus `ssl, tls, tlsv1.0` to `tlsv1.3` when TLS is available |
+| `hook active` | `yes` between `enable()` and `disable()` |
+| `sleep` | the hooked sleep functions (opt-in via `HOOK_SLEEP`) |
+| `DNS` | the DNS paths served by helper threads |
+| `DNS test delay (ms)` | only in a `-DFIBERIO_TEST_DNS_DELAY_MS` test build |
+| `TLS`, `OpenSSL library` | whether TLS is enabled, compiled-in OpenSSL version (`TLS: not compiled in` without OpenSSL) |
 
 ## Build notes
 
@@ -282,6 +423,12 @@ with `FIBERIO_MYSQL_HOST`, `FIBERIO_MYSQL_PORT` (MySQL), `FIBERIO_MARIADB_PORT`,
 socket test uses `FIBERIO_MYSQL_SOCKET` (plus `FIBERIO_MYSQL_SOCKET_USER` and
 `FIBERIO_MYSQL_SOCKET_PASSWORD`), and the TLS verify test uses
 `FIBERIO_MYSQL_SSL_CA`. Set `FIBERIO_SKIP_DB=1` to skip all database cases.
+
+`tests/2*` cover DNS and `ssl://`; the DNS interleave test (`200`) needs an
+extension built with `CFLAGS="-O2 -DFIBERIO_TEST_DNS_DELAY_MS=300"`, which
+makes every helper thread lookup sleep that long first so the test can see
+other fibers run meanwhile (the build defines `FiberIo\TEST_DNS_DELAY_MS`;
+the test skips on a normal build). CI builds both variants.
 
 `make test` runs PHP with `-n`, which drops the system's `pdo_mysql`. To run
 the database cases, call `run-tests.php` directly, as CI does:
