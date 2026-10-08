@@ -12,6 +12,9 @@ if (!defined('FiberIo\TEST_DNS_DELAY_MS')) die('skip needs a build with -DFIBERI
 require __DIR__ . '/inc/loop.inc';
 
 $delay = FiberIo\TEST_DNS_DELAY_MS / 1000;
+// The stock list, before the hook: glibc repeats 127.0.0.1 for /etc/hosts
+// with "multi on" (::1 localhost maps to it), macOS lists it once.
+$stockList = gethostbynamel('localhost');
 FiberIo\enable(TestLoop::waiter(...));
 
 $srv = stream_socket_server('tcp://127.0.0.1:0', $errno, $errstr);
@@ -39,6 +42,8 @@ TestLoop::run($fibers, 10.0, function () use (&$ticks): void {
 $elapsed = microtime(true) - $start;
 
 ksort($done);
+var_dump($done['gethostbynamel'] === $stockList);
+$done['gethostbynamel'] = array_values(array_unique($done['gethostbynamel']));
 var_dump($done);
 // Every lookup sleeps $delay in its helper thread; the three overlap.
 var_dump($elapsed >= $delay * 0.9);
@@ -50,6 +55,7 @@ var_dump(TestLoop::$waits);
 FiberIo\disable();
 ?>
 --EXPECT--
+bool(true)
 array(3) {
   ["connect"]=>
   bool(true)

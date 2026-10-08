@@ -8,11 +8,12 @@
   | a lookup runs getaddrinfo() in a detached helper thread and the       |
   | fiber parks on a pipe the helper writes one byte to when it is done.  |
   | getaddrinfo() keeps the system resolver semantics (/etc/hosts,        |
-  | nsswitch, the macOS resolver). The helper thread never calls a PHP    |
-  | API: it only uses getaddrinfo, malloc/free (through freeaddrinfo),    |
-  | write and close. Everything else (no fiber, no waiter, HOOK_DNS off,  |
-  | numeric hosts, 64 lookups already in flight, any setup failure)       |
-  | takes the stock blocking path, so results and error texts match.      |
+  | nsswitch, the macOS resolver); gethostbyname(l) use gethostbyname_r() |
+  | on Linux for the exact stock address list. The helper thread never    |
+  | calls a PHP API: only the resolver, malloc/free, write and close.     |
+  | Everything else (no fiber, no waiter, HOOK_DNS off, numeric hosts,    |
+  | 64 lookups already in flight, any setup failure) takes the stock      |
+  | blocking path, so results and error texts match.                      |
   +----------------------------------------------------------------------+
 */
 
@@ -46,6 +47,12 @@
 
 #ifndef MAXFQDNLEN
 # define MAXFQDNLEN 255
+#endif
+
+/* Linux (glibc, musl) has a thread-safe gethostbyname_r() with the GNU
+ * signature, the same name service the stock gethostbyname(3) uses. */
+#ifdef __linux__
+# define FIBERIO_DNS_HOSTENT 1
 #endif
 
 /* Lookups allowed in flight at once (process wide). Beyond this a lookup
@@ -86,6 +93,16 @@ typedef struct fiberio_dns_job {
 	int err;
 	struct addrinfo hints;
 	struct addrinfo *res;
+#ifdef FIBERIO_DNS_HOSTENT
+	/* gethostbyname(l) job: the helper runs gethostbyname_r() instead of
+	 * getaddrinfo(), so the address list (duplicates included, as glibc
+	 * returns them for /etc/hosts with "multi on") is exactly the stock one.
+	 * naddr: -1 not found, -2 the helper could not allocate (go stock),
+	 * otherwise the length of addrs. */
+	bool hostent;
+	int naddr;
+	struct in_addr *addrs;
+#endif
 	char host[];
 } fiberio_dns_job;
 
@@ -107,6 +124,9 @@ static void fiberio_dns_job_free(fiberio_dns_job *job)
 	if (job->res != NULL) {
 		freeaddrinfo(job->res);
 	}
+#ifdef FIBERIO_DNS_HOSTENT
+	free(job->addrs);
+#endif
 	close(job->rfd);
 	close(job->wfd);
 	free(job);
@@ -170,6 +190,53 @@ static void fiberio_dns_job_drop(fiberio_dns_job *job, bool helper)
 	}
 }
 
+#ifdef FIBERIO_DNS_HOSTENT
+/* gethostbyname_r() into job->addrs/naddr. Helper thread: libc only. */
+static void fiberio_dns_hostent_lookup(fiberio_dns_job *job)
+{
+	struct hostent he, *hp;
+	size_t buflen = 1024;
+	char *buf;
+	int herr, rc, i, n;
+
+	for (;;) {
+		buf = malloc(buflen);
+		if (buf == NULL) {
+			job->naddr = -2;
+			return;
+		}
+		hp = NULL;
+		rc = gethostbyname_r(job->host, &he, buf, buflen, &hp, &herr);
+		if (rc != ERANGE || buflen >= 1024 * 1024) {
+			break;
+		}
+		free(buf);
+		buflen *= 2;
+	}
+
+	if (rc != 0 || hp == NULL || hp->h_addr_list == NULL) {
+		job->naddr = -1;
+		free(buf);
+		return;
+	}
+	for (n = 0; hp->h_addr_list[n] != NULL; n++) {
+	}
+	if (n > 0) {
+		job->addrs = malloc((size_t) n * sizeof(*job->addrs));
+		if (job->addrs == NULL) {
+			job->naddr = -2;
+			free(buf);
+			return;
+		}
+		for (i = 0; i < n; i++) {
+			memcpy(&job->addrs[i].s_addr, hp->h_addr_list[i], sizeof(job->addrs[i].s_addr));
+		}
+	}
+	job->naddr = n;
+	free(buf);
+}
+#endif
+
 /* The helper thread. Runs with every signal blocked (inherited from the
  * creating thread), so PHP's signal handlers never run here. */
 static void *fiberio_dns_thread(void *arg)
@@ -189,11 +256,18 @@ static void *fiberio_dns_thread(void *arg)
 	}
 #endif
 
-	errno = 0;
-	rc = getaddrinfo(job->host, NULL, &job->hints, &res);
-	job->err = errno;
-	job->rc = rc;
-	job->res = res;
+#ifdef FIBERIO_DNS_HOSTENT
+	if (job->hostent) {
+		fiberio_dns_hostent_lookup(job);
+	} else
+#endif
+	{
+		errno = 0;
+		rc = getaddrinfo(job->host, NULL, &job->hints, &res);
+		job->err = errno;
+		job->rc = rc;
+		job->res = res;
+	}
 	__atomic_store_n(&job->done, 1, __ATOMIC_RELEASE);
 
 	fiberio_dns_wake(job);
@@ -342,7 +416,7 @@ static int fiberio_dns_pipe(int fds[2])
 
 /* Starts a lookup in a helper thread. NULL when the cap is reached or any
  * step fails; nothing is left behind then and the caller goes stock. */
-static fiberio_dns_job *fiberio_dns_start(const char *host, const struct addrinfo *hints)
+static fiberio_dns_job *fiberio_dns_start(const char *host, const struct addrinfo *hints, bool hostent)
 {
 	fiberio_dns_job *job;
 	pthread_attr_t attr;
@@ -371,10 +445,17 @@ static fiberio_dns_job *fiberio_dns_start(const char *host, const struct addrinf
 		goto fail_count;
 	}
 	memcpy(job->host, host, len + 1);
-	job->hints.ai_flags = hints->ai_flags;
-	job->hints.ai_family = hints->ai_family;
-	job->hints.ai_socktype = hints->ai_socktype;
-	job->hints.ai_protocol = hints->ai_protocol;
+	if (hints != NULL) {
+		job->hints.ai_flags = hints->ai_flags;
+		job->hints.ai_family = hints->ai_family;
+		job->hints.ai_socktype = hints->ai_socktype;
+		job->hints.ai_protocol = hints->ai_protocol;
+	}
+#ifdef FIBERIO_DNS_HOSTENT
+	job->hostent = hostent;
+#else
+	(void) hostent;
+#endif
 	job->php_ref = true;
 	job->helper_ref = true;
 	job->watch_fd = -1;
@@ -494,8 +575,11 @@ static bool fiberio_dns_numeric(const char *host)
 	return *host == '\0' || strchr(host, ':') != NULL || inet_aton(host, &in) != 0;
 }
 
-fiberio_dns_status fiberio_dns_resolve(const char *host, const struct addrinfo *hints,
-		struct timeval *timeout, int *rc, int *err, struct addrinfo **res)
+/* Starts a lookup and parks the fiber until it is done. DONE leaves the
+ * caller holding the finished job (it takes the result over, then calls
+ * fiberio_dns_release()); every other status has released it already. */
+static fiberio_dns_status fiberio_dns_run(const char *host, const struct addrinfo *hints,
+		bool hostent, struct timeval *timeout, fiberio_dns_job **out)
 {
 	struct timeval deadline = {0, 0}, remaining = {0, 0};
 	/* NULL, negative or zero: unbounded, as the stock lookup always is. */
@@ -503,13 +587,13 @@ fiberio_dns_status fiberio_dns_resolve(const char *host, const struct addrinfo *
 		&& (timeout->tv_sec > 0 || timeout->tv_usec > 0);
 	fiberio_dns_job *job;
 
-	*res = NULL;
+	*out = NULL;
 
 	if (host == NULL || !fiberio_dns_hooked() || fiberio_dns_numeric(host)) {
 		return FIBERIO_DNS_UNAVAILABLE;
 	}
 
-	job = fiberio_dns_start(host, hints);
+	job = fiberio_dns_start(host, hints, hostent);
 	if (job == NULL) {
 		return FIBERIO_DNS_UNAVAILABLE;
 	}
@@ -520,12 +604,7 @@ fiberio_dns_status fiberio_dns_resolve(const char *host, const struct addrinfo *
 
 	for (;;) {
 		if (__atomic_load_n(&job->done, __ATOMIC_ACQUIRE)) {
-			*rc = job->rc;
-			*err = job->err;
-			/* Take the result over; the helper no longer touches it. */
-			*res = job->res;
-			job->res = NULL;
-			fiberio_dns_release(job);
+			*out = job;
 			return FIBERIO_DNS_DONE;
 		}
 		if (__atomic_load_n(&job->orphaned, __ATOMIC_ACQUIRE)) {
@@ -553,6 +632,26 @@ fiberio_dns_status fiberio_dns_resolve(const char *host, const struct addrinfo *
 				return FIBERIO_DNS_UNAVAILABLE;
 		}
 	}
+}
+
+fiberio_dns_status fiberio_dns_resolve(const char *host, const struct addrinfo *hints,
+		struct timeval *timeout, int *rc, int *err, struct addrinfo **res)
+{
+	fiberio_dns_job *job;
+	fiberio_dns_status status;
+
+	*res = NULL;
+
+	status = fiberio_dns_run(host, hints, false, timeout, &job);
+	if (status == FIBERIO_DNS_DONE) {
+		*rc = job->rc;
+		*err = job->err;
+		/* Take the result over; the helper no longer touches it. */
+		*res = job->res;
+		job->res = NULL;
+		fiberio_dns_release(job);
+	}
+	return status;
 }
 /* }}} */
 
@@ -687,9 +786,9 @@ int fiberio_getaddresses(const char *host, int socktype, struct sockaddr ***sal,
  * after that). A wrapper takes over only for a single string argument the
  * stock function would accept and look up (no NUL byte, not too long, not
  * numeric) while hooked; everything else, including every warning and
- * TypeError, comes from the original handler. The lookup is
- * getaddrinfo(AF_INET, SOCK_STREAM) instead of gethostbyname(3): the same
- * name service, IPv4 only; on failure the stock return values come back
+ * TypeError, comes from the original handler. On Linux the lookup is
+ * gethostbyname_r(), elsewhere getaddrinfo(AF_INET, SOCK_STREAM) (the same
+ * name service, IPv4 only); on failure the stock return values come back
  * (the name, or false) without a warning, as stock. */
 
 static zif_handler fiberio_orig_gethostbyname;
@@ -713,40 +812,104 @@ static zend_string *fiberio_dns_name_arg(zend_execute_data *execute_data)
 	return Z_STR_P(arg);
 }
 
-/* FIBERIO_DNS_DONE with a non-NULL *res on success. */
-static fiberio_dns_status fiberio_dns_ipv4(zend_string *name, struct addrinfo **res)
+/* The IPv4 addresses of name, in the order (and, on Linux, with the
+ * duplicates) the stock gethostbyname(3) lists them. On FIBERIO_DNS_DONE
+ * *naddr is -1 when the name was not found, otherwise the length of *addrs,
+ * a malloc()ed array the caller free()s. */
+static fiberio_dns_status fiberio_dns_ipv4(zend_string *name, struct in_addr **addrs, int *naddr)
 {
-	struct addrinfo hints;
+	fiberio_dns_job *job;
 	fiberio_dns_status status;
-	int rc = 0, err = 0;
+
+	*addrs = NULL;
+	*naddr = -1;
+
+#ifdef FIBERIO_DNS_HOSTENT
+	status = fiberio_dns_run(ZSTR_VAL(name), NULL, true, NULL, &job);
+	if (status != FIBERIO_DNS_DONE) {
+		return status;
+	}
+	if (job->naddr == -2) {
+		/* The helper ran out of memory: let the stock call answer. */
+		fiberio_dns_release(job);
+		return FIBERIO_DNS_UNAVAILABLE;
+	}
+	*naddr = job->naddr;
+	*addrs = job->addrs;
+	job->addrs = NULL;
+	fiberio_dns_release(job);
+	return FIBERIO_DNS_DONE;
+#else
+	/* getaddrinfo(AF_INET, SOCK_STREAM): the same name service, each
+	 * address once, as gethostbyname(3) lists them here. */
+	struct addrinfo hints, *res = NULL, *ai, *seen;
+	int n = 0;
 
 	memset(&hints, 0, sizeof(hints));
 	hints.ai_family = AF_INET;
 	hints.ai_socktype = SOCK_STREAM;
 
-	status = fiberio_dns_resolve(ZSTR_VAL(name), &hints, NULL, &rc, &err, res);
-	if (status == FIBERIO_DNS_DONE && rc != 0) {
-		if (*res != NULL) {
-			freeaddrinfo(*res);
-			*res = NULL;
+	status = fiberio_dns_run(ZSTR_VAL(name), &hints, false, NULL, &job);
+	if (status != FIBERIO_DNS_DONE) {
+		return status;
+	}
+	if (job->rc == 0) {
+		res = job->res;
+		job->res = NULL;
+	}
+	fiberio_dns_release(job);
+	if (res == NULL) {
+		return FIBERIO_DNS_DONE;
+	}
+
+	for (ai = res; ai != NULL; ai = ai->ai_next) {
+		n++;
+	}
+	*addrs = malloc((size_t) n * sizeof(**addrs));
+	if (*addrs == NULL) {
+		freeaddrinfo(res);
+		return FIBERIO_DNS_UNAVAILABLE;
+	}
+	n = 0;
+	for (ai = res; ai != NULL; ai = ai->ai_next) {
+		struct in_addr in;
+		bool dup = false;
+
+		if (ai->ai_family != AF_INET) {
+			continue;
+		}
+		in = ((struct sockaddr_in *) ai->ai_addr)->sin_addr;
+		for (seen = res; seen != ai; seen = seen->ai_next) {
+			if (seen->ai_family == AF_INET
+					&& ((struct sockaddr_in *) seen->ai_addr)->sin_addr.s_addr == in.s_addr) {
+				dup = true;
+				break;
+			}
+		}
+		if (!dup) {
+			(*addrs)[n++] = in;
 		}
 	}
-	return status;
+	freeaddrinfo(res);
+	*naddr = n;
+	return FIBERIO_DNS_DONE;
+#endif
 }
 
 static ZEND_NAMED_FUNCTION(fiberio_gethostbyname)
 {
 	zend_string *name = fiberio_dns_name_arg(execute_data);
-	struct addrinfo *res = NULL, *ai;
+	struct in_addr *addrs = NULL;
 	char addr4[INET_ADDRSTRLEN];
-	const char *address = NULL;
+	const char *address;
+	int naddr;
 
 	if (name == NULL) {
 		fiberio_orig_gethostbyname(INTERNAL_FUNCTION_PARAM_PASSTHRU);
 		return;
 	}
 
-	switch (fiberio_dns_ipv4(name, &res)) {
+	switch (fiberio_dns_ipv4(name, &addrs, &naddr)) {
 		case FIBERIO_DNS_UNAVAILABLE:
 		case FIBERIO_DNS_TIMEOUT:
 			fiberio_orig_gethostbyname(INTERNAL_FUNCTION_PARAM_PASSTHRU);
@@ -757,22 +920,14 @@ static ZEND_NAMED_FUNCTION(fiberio_gethostbyname)
 			break;
 	}
 
-	for (ai = res; ai != NULL; ai = ai->ai_next) {
-		if (ai->ai_family == AF_INET) {
-			address = inet_ntop(AF_INET, &((struct sockaddr_in *) ai->ai_addr)->sin_addr, addr4, INET_ADDRSTRLEN);
-			if (address == NULL) {
-				freeaddrinfo(res);
-				php_error_docref(NULL, E_WARNING, "Host name to ip failed %s", ZSTR_VAL(name));
-				RETURN_STR_COPY(name);
-			}
-			break;
-		}
+	if (naddr <= 0) {
+		free(addrs);
+		RETURN_STR_COPY(name);
 	}
-	if (res != NULL) {
-		freeaddrinfo(res);
-	}
-
+	address = inet_ntop(AF_INET, &addrs[0], addr4, INET_ADDRSTRLEN);
+	free(addrs);
 	if (address == NULL) {
+		php_error_docref(NULL, E_WARNING, "Host name to ip failed %s", ZSTR_VAL(name));
 		RETURN_STR_COPY(name);
 	}
 	RETURN_STRING(address);
@@ -781,15 +936,16 @@ static ZEND_NAMED_FUNCTION(fiberio_gethostbyname)
 static ZEND_NAMED_FUNCTION(fiberio_gethostbynamel)
 {
 	zend_string *name = fiberio_dns_name_arg(execute_data);
-	struct addrinfo *res = NULL, *ai, *seen;
+	struct in_addr *addrs = NULL;
 	char addr4[INET_ADDRSTRLEN];
+	int naddr, i;
 
 	if (name == NULL) {
 		fiberio_orig_gethostbynamel(INTERNAL_FUNCTION_PARAM_PASSTHRU);
 		return;
 	}
 
-	switch (fiberio_dns_ipv4(name, &res)) {
+	switch (fiberio_dns_ipv4(name, &addrs, &naddr)) {
 		case FIBERIO_DNS_UNAVAILABLE:
 		case FIBERIO_DNS_TIMEOUT:
 			fiberio_orig_gethostbynamel(INTERNAL_FUNCTION_PARAM_PASSTHRU);
@@ -800,39 +956,20 @@ static ZEND_NAMED_FUNCTION(fiberio_gethostbynamel)
 			break;
 	}
 
-	if (res == NULL) {
+	if (naddr < 0) {
+		free(addrs);
 		RETURN_FALSE;
 	}
 
 	array_init(return_value);
-
-	for (ai = res; ai != NULL; ai = ai->ai_next) {
-		struct in_addr in;
-		bool dup = false;
-
-		if (ai->ai_family != AF_INET) {
-			continue;
-		}
-		in = ((struct sockaddr_in *) ai->ai_addr)->sin_addr;
-		/* gethostbyname(3) lists each address once. */
-		for (seen = res; seen != ai; seen = seen->ai_next) {
-			if (seen->ai_family == AF_INET
-					&& ((struct sockaddr_in *) seen->ai_addr)->sin_addr.s_addr == in.s_addr) {
-				dup = true;
-				break;
-			}
-		}
-		if (dup) {
-			continue;
-		}
-		if (inet_ntop(AF_INET, &in, addr4, INET_ADDRSTRLEN) == NULL) {
+	for (i = 0; i < naddr; i++) {
+		if (inet_ntop(AF_INET, &addrs[i], addr4, INET_ADDRSTRLEN) == NULL) {
 			php_error_docref(NULL, E_WARNING, "Host name to ip failed %s", ZSTR_VAL(name));
 			continue;
 		}
 		add_next_index_string(return_value, addr4);
 	}
-
-	freeaddrinfo(res);
+	free(addrs);
 }
 
 static void fiberio_dns_wrap(const char *fname, size_t len, zif_handler *saved, zif_handler wrapper)

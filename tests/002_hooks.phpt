@@ -2,6 +2,8 @@
 Hook constants and enable() with an explicit hooks argument
 --EXTENSIONS--
 fiberio
+--SKIPIF--
+<?php if (PHP_ZTS) die('skip NTS only'); ?>
 --FILE--
 <?php
 var_dump(FiberIo\HOOK_SLEEP, FiberIo\HOOK_DNS, FiberIo\HOOK_SSL, FiberIo\HOOK_ALL, FiberIo\HOOK_DEFAULT);
