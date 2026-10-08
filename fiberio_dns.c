@@ -57,25 +57,31 @@
 
 /* {{{ Jobs
  *
- * A job is shared by the PHP side and the helper thread and holds one
- * reference for each (refs starts at 2). Whoever drops the last reference
- * frees it, its result and both pipe ends, so a fiber that gives up (timeout,
- * waiter threw, fiber destroyed) never waits for the thread, and a thread
- * that finishes late never touches freed memory. All fields shared with the
- * helper are accessed through __atomic builtins; done is stored with release
- * semantics after rc/err/res are written. */
+ * A job is shared by the PHP side and the helper thread, each holding one
+ * reference (php_ref, helper_ref). Both flags and the in-flight list are
+ * guarded by fiberio_dns_lock; whoever drops the last reference unlinks the
+ * job and frees it, its result and both pipe ends, so a fiber that gives up
+ * (timeout, waiter threw, fiber destroyed) never waits for the thread, and a
+ * thread that finishes late never touches freed memory. A job stays listed
+ * until both references are gone, so a forked child (where the helper does
+ * not exist) can still find and free one the PHP side already let go of.
+ * rc, err and res are written by the helper before done is stored with
+ * release semantics, and only read by the PHP side after done. */
 
 typedef struct fiberio_dns_job {
-	/* In-flight list (PHP side only, under fiberio_dns_lock). */
+	/* In-flight list, under fiberio_dns_lock. */
 	struct fiberio_dns_job *prev, *next;
-	int refs;
-	/* 1 while the helper thread still holds its reference. */
-	int helper_ref;
+	/* References, under fiberio_dns_lock. */
+	bool php_ref;
+	bool helper_ref;
 	/* Set once rc, err and res are written. */
 	int done;
 	/* Set in a forked child: the helper thread does not exist there. */
 	int orphaned;
 	int rfd, wfd;
+	/* The dup of rfd the waiter is watching while the fiber is parked, -1
+	 * otherwise (PHP thread only; fork runs on the PHP thread). */
+	int watch_fd;
 	int rc;
 	int err;
 	struct addrinfo hints;
@@ -106,13 +112,6 @@ static void fiberio_dns_job_free(fiberio_dns_job *job)
 	free(job);
 }
 
-static void fiberio_dns_job_decref(fiberio_dns_job *job)
-{
-	if (__atomic_sub_fetch(&job->refs, 1, __ATOMIC_ACQ_REL) == 0) {
-		fiberio_dns_job_free(job);
-	}
-}
-
 static void fiberio_dns_wake(fiberio_dns_job *job)
 {
 	ssize_t n;
@@ -120,6 +119,55 @@ static void fiberio_dns_wake(fiberio_dns_job *job)
 	do {
 		n = write(job->wfd, "", 1);
 	} while (n == -1 && errno == EINTR);
+}
+
+/* Caller holds fiberio_dns_lock. */
+static void fiberio_dns_list_unlink(fiberio_dns_job *job)
+{
+	if (job->prev != NULL) {
+		job->prev->next = job->next;
+	} else {
+		fiberio_dns_jobs = job->next;
+	}
+	if (job->next != NULL) {
+		job->next->prev = job->prev;
+	}
+	job->prev = job->next = NULL;
+}
+
+static void fiberio_dns_list_add(fiberio_dns_job *job)
+{
+	pthread_mutex_lock(&fiberio_dns_lock);
+	job->prev = NULL;
+	job->next = fiberio_dns_jobs;
+	if (fiberio_dns_jobs != NULL) {
+		fiberio_dns_jobs->prev = job;
+	}
+	fiberio_dns_jobs = job;
+	pthread_mutex_unlock(&fiberio_dns_lock);
+}
+
+/* Drops one side's reference (helper true: the helper's); frees the job
+ * when the other side has already let go. */
+static void fiberio_dns_job_drop(fiberio_dns_job *job, bool helper)
+{
+	bool last;
+
+	pthread_mutex_lock(&fiberio_dns_lock);
+	if (helper) {
+		job->helper_ref = false;
+	} else {
+		job->php_ref = false;
+	}
+	last = !job->php_ref && !job->helper_ref;
+	if (last) {
+		fiberio_dns_list_unlink(job);
+	}
+	pthread_mutex_unlock(&fiberio_dns_lock);
+
+	if (last) {
+		fiberio_dns_job_free(job);
+	}
 }
 
 /* The helper thread. Runs with every signal blocked (inherited from the
@@ -149,41 +197,12 @@ static void *fiberio_dns_thread(void *arg)
 	__atomic_store_n(&job->done, 1, __ATOMIC_RELEASE);
 
 	fiberio_dns_wake(job);
+	fiberio_dns_job_drop(job, true);
 
-	if (__atomic_exchange_n(&job->helper_ref, 0, __ATOMIC_ACQ_REL)) {
-		fiberio_dns_job_decref(job);
-	}
 	/* Last touch of shared state: MSHUTDOWN drains on this counter. */
 	__atomic_sub_fetch(&fiberio_dns_in_flight, 1, __ATOMIC_ACQ_REL);
 
 	return NULL;
-}
-
-static void fiberio_dns_list_add(fiberio_dns_job *job)
-{
-	pthread_mutex_lock(&fiberio_dns_lock);
-	job->prev = NULL;
-	job->next = fiberio_dns_jobs;
-	if (fiberio_dns_jobs != NULL) {
-		fiberio_dns_jobs->prev = job;
-	}
-	fiberio_dns_jobs = job;
-	pthread_mutex_unlock(&fiberio_dns_lock);
-}
-
-static void fiberio_dns_list_remove(fiberio_dns_job *job)
-{
-	pthread_mutex_lock(&fiberio_dns_lock);
-	if (job->prev != NULL) {
-		job->prev->next = job->next;
-	} else {
-		fiberio_dns_jobs = job->next;
-	}
-	if (job->next != NULL) {
-		job->next->prev = job->prev;
-	}
-	job->prev = job->next = NULL;
-	pthread_mutex_unlock(&fiberio_dns_lock);
 }
 /* }}} */
 
@@ -191,13 +210,19 @@ static void fiberio_dns_list_remove(fiberio_dns_job *job)
  *
  * A forked child has only the forking thread: helper threads that were
  * running in the parent do not exist there, and a fiber parked on one of
- * their pipes would wait forever. The child handler drops the reference of
- * every vanished helper, marks its job orphaned and writes the wake byte
- * itself; the woken fiber sees orphaned and resolves with the stock
- * blocking call. Jobs the PHP side had already given up on are only held
- * by their (vanished) helper and leak in the child. New lookups in the
- * child start new threads as usual. The prepare/parent/child handlers keep
- * the list lock consistent across fork(). */
+ * their pipes would wait forever. Parent and child also share every job
+ * pipe (FD_CLOEXEC does not apply to fork), so a byte either one writes or
+ * drains could be stolen from the other, leaving a fiber parked forever.
+ *
+ * The child handler therefore detaches every job from the parent's pipe: a
+ * fresh pipe, pre-loaded with one byte, is dup2()ed over rfd, wfd and the
+ * waiter's watch fd, so the child's parked fiber wakes on its own pipe and
+ * the child never touches the parent's. A job whose helper vanished is
+ * marked orphaned (the woken fiber resolves with the stock blocking call),
+ * unless its result was already in; one the PHP side already let go of is
+ * freed. New lookups in the child start new threads as usual. The
+ * prepare/parent/child handlers keep the list lock consistent across
+ * fork(). */
 
 static void fiberio_dns_atfork_prepare(void)
 {
@@ -209,20 +234,69 @@ static void fiberio_dns_atfork_parent(void)
 	pthread_mutex_unlock(&fiberio_dns_lock);
 }
 
+static int fiberio_dns_cloexec(int fd)
+{
+	return fcntl(fd, F_SETFD, FD_CLOEXEC);
+}
+
+/* Moves a job of the child onto a fresh pipe holding one wake byte. */
+static void fiberio_dns_child_repipe(fiberio_dns_job *job)
+{
+	int fds[2], fl;
+	ssize_t n;
+
+	if (pipe(fds) != 0) {
+		goto fallback;
+	}
+	fl = fcntl(fds[0], F_GETFL, 0);
+	if (fl == -1 || fcntl(fds[0], F_SETFL, fl | O_NONBLOCK) == -1) {
+		goto fallback_close;
+	}
+	do {
+		n = write(fds[1], "", 1);
+	} while (n == -1 && errno == EINTR);
+	if (n != 1) {
+		goto fallback_close;
+	}
+
+	if (dup2(fds[0], job->rfd) == -1 || dup2(fds[1], job->wfd) == -1) {
+		goto fallback_close;
+	}
+	(void) fiberio_dns_cloexec(job->rfd);
+	(void) fiberio_dns_cloexec(job->wfd);
+	if (job->watch_fd >= 0) {
+		(void) dup2(fds[0], job->watch_fd);
+	}
+	close(fds[0]);
+	close(fds[1]);
+	return;
+
+fallback_close:
+	close(fds[0]);
+	close(fds[1]);
+fallback:
+	/* Out of descriptors: wake through the shared pipe as a last resort. */
+	fiberio_dns_wake(job);
+}
+
 static void fiberio_dns_atfork_child(void)
 {
-	fiberio_dns_job *job;
+	fiberio_dns_job *job, *next;
 
-	for (job = fiberio_dns_jobs; job != NULL; job = job->next) {
-		if (!__atomic_exchange_n(&job->helper_ref, 0, __ATOMIC_ACQ_REL)) {
-			continue; /* the helper finished before the fork */
+	for (job = fiberio_dns_jobs; job != NULL; job = next) {
+		next = job->next;
+
+		/* No helper thread exists in the child. */
+		job->helper_ref = false;
+		if (!job->php_ref) {
+			fiberio_dns_list_unlink(job);
+			fiberio_dns_job_free(job);
+			continue;
 		}
-		/* The PHP side still holds its reference: this never frees. */
-		__atomic_sub_fetch(&job->refs, 1, __ATOMIC_ACQ_REL);
 		if (!__atomic_load_n(&job->done, __ATOMIC_ACQUIRE)) {
 			__atomic_store_n(&job->orphaned, 1, __ATOMIC_RELEASE);
-			fiberio_dns_wake(job);
 		}
+		fiberio_dns_child_repipe(job);
 	}
 	__atomic_store_n(&fiberio_dns_in_flight, 0, __ATOMIC_RELEASE);
 	pthread_mutex_unlock(&fiberio_dns_lock);
@@ -301,8 +375,9 @@ static fiberio_dns_job *fiberio_dns_start(const char *host, const struct addrinf
 	job->hints.ai_family = hints->ai_family;
 	job->hints.ai_socktype = hints->ai_socktype;
 	job->hints.ai_protocol = hints->ai_protocol;
-	job->refs = 2;
-	job->helper_ref = 1;
+	job->php_ref = true;
+	job->helper_ref = true;
+	job->watch_fd = -1;
 
 	if (fiberio_dns_pipe(fds) != 0) {
 		free(job);
@@ -330,7 +405,9 @@ static fiberio_dns_job *fiberio_dns_start(const char *host, const struct addrinf
 	pthread_attr_destroy(&attr);
 
 	if (rc != 0) {
-		fiberio_dns_list_remove(job);
+		pthread_mutex_lock(&fiberio_dns_lock);
+		fiberio_dns_list_unlink(job);
+		pthread_mutex_unlock(&fiberio_dns_lock);
 		goto fail_job;
 	}
 
@@ -346,8 +423,7 @@ fail_count:
 /* The PHP side lets go of a job; the helper may still hold it. */
 static void fiberio_dns_release(fiberio_dns_job *job)
 {
-	fiberio_dns_list_remove(job);
-	fiberio_dns_job_decref(job);
+	fiberio_dns_job_drop(job, false);
 }
 
 static void fiberio_dns_drain_pipe(int fd)
@@ -356,6 +432,47 @@ static void fiberio_dns_drain_pipe(int fd)
 
 	while (read(fd, buf, sizeof(buf)) > 0) {
 	}
+}
+
+/* Parks the fiber until the job's pipe is readable. Like fiberio_wait_fd(),
+ * the waiter gets a temporary resource wrapping dup(rfd), but the dup is
+ * recorded in the job so a fork can redirect it (see fiberio_dns_child_repipe).
+ * FAILED when no resource can be built: the caller then goes stock. */
+static fiberio_wait_result fiberio_dns_wait(fiberio_dns_job *job, struct timeval *timeout)
+{
+	fiberio_wait_result result = FIBERIO_WAIT_FAILED;
+	zend_resource *res;
+	php_stream *ws;
+	zval stream_arg;
+	int dupfd;
+
+	if (!fiberio_can_call_waiter()) {
+		return FIBERIO_WAIT_FAILED;
+	}
+	dupfd = dup(job->rfd);
+	if (dupfd < 0) {
+		return FIBERIO_WAIT_FAILED;
+	}
+	ws = php_stream_sock_open_from_socket(dupfd, NULL);
+	if (ws == NULL) {
+		close(dupfd);
+		return FIBERIO_WAIT_FAILED;
+	}
+	res = ws->res;
+
+	job->watch_fd = dupfd;
+	ZVAL_RES(&stream_arg, res);
+	fiberio_invoke_waiter(&stream_arg, FIBERIO_READABLE, timeout, &result);
+	job->watch_fd = -1;
+
+	/* The same drop as fiberio_res_drop(): close the stream (and dupfd),
+	 * then release our reference. */
+	if (res->type != -1) {
+		zend_list_close(res);
+	}
+	zend_list_delete(res);
+
+	return result;
 }
 
 /* True when a lookup for host may be taken over: hooked and inside a fiber
@@ -381,7 +498,9 @@ fiberio_dns_status fiberio_dns_resolve(const char *host, const struct addrinfo *
 		struct timeval *timeout, int *rc, int *err, struct addrinfo **res)
 {
 	struct timeval deadline = {0, 0}, remaining = {0, 0};
-	bool bounded = timeout != NULL && timeout->tv_sec >= 0;
+	/* NULL, negative or zero: unbounded, as the stock lookup always is. */
+	bool bounded = timeout != NULL && timeout->tv_sec >= 0
+		&& (timeout->tv_sec > 0 || timeout->tv_usec > 0);
 	fiberio_dns_job *job;
 
 	*res = NULL;
@@ -418,7 +537,7 @@ fiberio_dns_status fiberio_dns_resolve(const char *host, const struct addrinfo *
 			return FIBERIO_DNS_TIMEOUT;
 		}
 
-		switch (fiberio_wait_fd(job->rfd, FIBERIO_READABLE, bounded ? &remaining : NULL)) {
+		switch (fiberio_dns_wait(job, bounded ? &remaining : NULL)) {
 			case FIBERIO_WAIT_READY:
 				fiberio_dns_drain_pipe(job->rfd);
 				break;
@@ -459,7 +578,7 @@ static void fiberio_gai_failed(const char *host, int n, zend_string **error_stri
 
 /* php_network_getaddresses() (main/network.c, PHP 8.5) with the lookup in a
  * helper thread: same addresses, same return value, same warnings and error
- * texts. timeout bounds the lookup (NULL or negative: unbounded); when it
+ * texts. timeout bounds the lookup (NULL, negative or zero: unbounded); when it
  * expires the result is the stock EAI_AGAIN failure. */
 int fiberio_getaddresses(const char *host, int socktype, struct sockaddr ***sal,
 		zend_string **error_string, struct timeval *timeout)

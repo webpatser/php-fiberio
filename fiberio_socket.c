@@ -648,8 +648,22 @@ static php_socket_t fiberio_connect_socket_to_host(php_stream *stream, fiberio_s
 	int n;
 
 	/* Inside a fiber the lookup runs in a helper thread, bounded by the
-	 * connect timeout (expiry gives the stock EAI_AGAIN failure). */
-	if (fiberio_getaddresses(host, SOCK_STREAM, &psal, error_string, timeout) == 0) {
+	 * connect timeout (expiry gives the stock EAI_AGAIN failure), and the
+	 * time it took comes off that timeout, so lookup plus connect stay
+	 * within it. An asynchronous connect never waits for the connect, so
+	 * like stock its lookup is unbounded; so is one with a zero or negative
+	 * timeout. Outside a fiber the stock lookup blocks and, as in stock,
+	 * does not count against the connect timeout. */
+	bool dns_timed = !asynchronous && timeout != NULL && timeout->tv_sec >= 0
+		&& (timeout->tv_sec > 0 || timeout->tv_usec > 0)
+		&& FIBERIO_G(enabled) && (FIBERIO_G(hooks) & FIBERIO_HOOK_DNS)
+		&& fiberio_can_call_waiter();
+
+	if (dns_timed) {
+		fiberio_deadline(&limit_time, timeout);
+	}
+
+	if (fiberio_getaddresses(host, SOCK_STREAM, &psal, error_string, asynchronous ? NULL : timeout) == 0) {
 		/* could not resolve address(es) */
 		if (error_code && EG(exception)) {
 			*error_code = ECANCELED;
@@ -657,7 +671,11 @@ static php_socket_t fiberio_connect_socket_to_host(php_stream *stream, fiberio_s
 		return -1;
 	}
 
-	if (timeout) {
+	if (dns_timed) {
+		/* An expired deadline leaves a zero timeout: the connect then
+		 * times out unless it completes at once. */
+		(void) fiberio_remaining(&limit_time, &working_timeout);
+	} else if (timeout) {
 		working_timeout = *timeout;
 		fiberio_deadline(&limit_time, timeout);
 	}
