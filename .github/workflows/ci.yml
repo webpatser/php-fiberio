@@ -187,6 +187,52 @@ jobs:
           NO_INTERACTION: "1"
           REPORT_EXIT_STATUS: "1"
 
+  # A build whose DNS helper thread sleeps before every getaddrinfo(), so the
+  # DNS phpt can prove a lookup parks only its own fiber and that the
+  # connect timeout bounds it. Tests 200 and 205 skip without the define, so
+  # any skip of a tests/2* phpt fails this job.
+  dns-delay:
+    name: DNS delay build (PHP 8.5 on ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup PHP 8.5
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.5'
+          tools: phpize
+          coverage: none
+
+      - name: install OpenSSL headers (fiberio TLS)
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq libssl-dev pkg-config
+
+      - name: phpize + configure + make (FIBERIO_TEST_DNS_DELAY_MS=300)
+        run: |
+          phpize
+          CFLAGS="-O2 -DFIBERIO_TEST_DNS_DELAY_MS=300" ./configure --enable-fiberio
+          make
+
+      - name: require the delay in the build
+        run: php -n -d extension=modules/fiberio.so --ri fiberio | grep -q '^DNS test delay (ms) => 300$'
+
+      - name: make test (DNS phpt)
+        shell: bash
+        run: |
+          make test TESTS="--show-diff tests/2*.phpt" 2>&1 | tee "$RUNNER_TEMP/dns.log"
+          test "${PIPESTATUS[0]}" -eq 0
+        env:
+          NO_INTERACTION: "1"
+          REPORT_EXIT_STATUS: "1"
+
+      - name: fail if any DNS phpt skipped
+        shell: bash
+        run: |
+          if grep -E 'SKIP.*\[tests/2[0-9]{2}_dns' "$RUNNER_TEMP/dns.log"; then
+            echo "::error::DNS phpt skipped in the delay build"
+            exit 1
+          fi
+
   # Valgrind and ASan run the C-level suite (tests/0*); the pdo_mysql phpt
   # skip here (make test runs PHP with -n, so pdo_mysql is not loaded). The
   # build-test jobs cover them.
