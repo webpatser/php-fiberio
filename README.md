@@ -134,6 +134,14 @@ function (?resource $stream, int $events, ?float $timeout): bool
   call and must be updated before it opts into `HOOK_SLEEP`.
   `FiberIo\RevoltWaiter` handles it. Without `HOOK_SLEEP` the waiter never
   sees a null stream, so v0.1 waiters keep working.
+- **Never suspend the event loop's own fiber.** With `HOOK_SLEEP` on,
+  fiberio also hooks the `usleep()` an event loop makes in its own fiber
+  while it idles until the next timer, so the waiter can be called from that
+  fiber. A waiter must not suspend there (the loop would park on itself:
+  an assertion in Revolt, a hang otherwise); it must block instead. For a
+  timer call, returning `true` early is enough, fiberio then sleeps the rest
+  blocking; for a stream call, wait with `stream_select()`.
+  `FiberIo\RevoltWaiter` does this.
 
 Any callable works: a Closure, an invokable object, `'Class::method'`, or
 `[$this, 'privateMethod']` from inside the class. `enable()` turns it into

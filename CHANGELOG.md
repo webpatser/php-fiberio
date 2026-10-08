@@ -5,6 +5,17 @@ All notable changes to this project go here. Format follows
 once the project hits 1.0; until then, breaking changes can land in any 0.x
 minor and are called out in the entry.
 
+## [0.2.1] - 2026-10-08
+
+### Fixed
+
+- `FiberIo\RevoltWaiter` no longer suspends the Revolt event loop's own
+  fiber. With `HOOK_SLEEP` on, fiberio also hooks the `usleep()` the loop
+  makes while it idles until the next timer; the waiter then called
+  `EventLoop::getSuspension()` from the loop fiber, which trips Revolt's
+  assertion and, with assertions off, parks the loop on itself and hangs.
+  The waiter now detects the loop fiber and blocks there instead.
+
 ## [0.2.0] - 2026-10-08
 
 ### Added
