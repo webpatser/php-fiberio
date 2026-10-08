@@ -21,6 +21,13 @@ extern zend_module_entry fiberio_module_entry;
 #define FIBERIO_READABLE 1
 #define FIBERIO_WRITABLE 2
 
+/* Hook bits for FiberIo\enable($waiter, $hooks) (FiberIo\HOOK_*). The
+ * tcp:// and unix:// transports are always hooked while enabled. */
+#define FIBERIO_HOOK_SLEEP 1
+#define FIBERIO_HOOK_DNS   2
+#define FIBERIO_HOOK_SSL   4
+#define FIBERIO_HOOK_ALL   (FIBERIO_HOOK_SLEEP | FIBERIO_HOOK_DNS | FIBERIO_HOOK_SSL)
+
 /* What a parked fiber is doing on a stream (fiberio_sock.parked). */
 #define FIBERIO_PARK_NONE  0
 #define FIBERIO_PARK_READ  1
@@ -33,6 +40,14 @@ typedef enum {
 	FIBERIO_WAIT_FAILED,      /* poll() failed, errno is set */
 	FIBERIO_WAIT_ABORTED,     /* the waiter threw (exception left pending) */
 } fiberio_wait_result;
+
+/* Outcome of fiberio_wait_timer(). */
+typedef enum {
+	FIBERIO_TIMER_UNAVAILABLE = 0, /* no waiter may run here, use the stock path */
+	FIBERIO_TIMER_ELAPSED,         /* the waiter returned false: the time is up */
+	FIBERIO_TIMER_WOKEN,           /* the waiter returned true: woken early */
+	FIBERIO_TIMER_ABORTED,         /* the waiter threw (exception left pending) */
+} fiberio_timer_result;
 
 /* TLS state of a fiberio tcp stream (fiberio_tls.c). */
 typedef struct fiberio_tls fiberio_tls;
@@ -77,6 +92,8 @@ ZEND_BEGIN_MODULE_GLOBALS(fiberio)
 	php_stream_transport_factory saved_tcp;
 	php_stream_transport_factory saved_unix;
 	bool enabled;
+	/* FIBERIO_HOOK_* bits passed to enable(), 0 while disabled. */
+	zend_long hooks;
 ZEND_END_MODULE_GLOBALS(fiberio)
 
 ZEND_EXTERN_MODULE_GLOBALS(fiberio)
@@ -85,6 +102,10 @@ ZEND_EXTERN_MODULE_GLOBALS(fiberio)
 /* fiberio.c */
 fiberio_wait_result fiberio_wait(php_stream *stream, fiberio_sock *sock, int park,
 		php_socket_t fd, int events, int poll_events, struct timeval *timeout);
+void fiberio_invoke_waiter(zval *stream_arg, int events, struct timeval *timeout,
+		fiberio_wait_result *result);
+fiberio_timer_result fiberio_wait_timer(struct timeval *timeout);
+fiberio_wait_result fiberio_wait_fd(php_socket_t fd, int events, struct timeval *timeout);
 bool fiberio_stream_busy(fiberio_sock *sock, int op);
 ssize_t fiberio_send_nowait(php_socket_t fd, const void *buf, size_t len, int flags);
 void fiberio_waiter_res_release(fiberio_sock *sock);

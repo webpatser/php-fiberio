@@ -73,6 +73,7 @@ static void fiberio_restore(void)
 		fiberio_swap_out("unix", sizeof("unix") - 1, &FIBERIO_G(saved_unix));
 		FIBERIO_G(enabled) = false;
 	}
+	FIBERIO_G(hooks) = 0;
 
 	/* Detach before releasing: dropping the last reference can run a
 	 * destructor that calls back into FiberIo\*. */
@@ -195,8 +196,6 @@ static bool fiberio_can_call_waiter(void)
 		&& !(EG(flags) & (EG_FLAGS_IN_SHUTDOWN | EG_FLAGS_IN_RESOURCE_SHUTDOWN));
 }
 
-/* Calls the waiter. Returns false when no waiter resource could be built, in
- * which case the caller falls back to poll(). */
 /* Marks the stream as having a fiber parked on it. While parked, fclose()
  * from another fiber is refused (PHP_STREAM_FLAG_NO_FCLOSE) instead of
  * freeing the stream under the parked fiber's feet. */
@@ -232,23 +231,20 @@ bool fiberio_stream_busy(fiberio_sock *sock, int op)
 	return false;
 }
 
-static bool fiberio_call_waiter(php_stream *stream, fiberio_sock *sock, int park,
-		php_socket_t fd, int events, struct timeval *timeout, fiberio_wait_result *result)
+/* Calls the waiter as $waiter($stream_arg, $events, $timeout) and stores
+ * what it said in *result: READY for true, TIMEOUT for false, ABORTED (errno
+ * ECANCELED, exception left pending) when it threw. The caller must have
+ * checked fiberio_can_call_waiter(). */
+void fiberio_invoke_waiter(zval *stream_arg, int events, struct timeval *timeout,
+		fiberio_wait_result *result)
 {
 	zend_fcall_info_cache fcc;
 	zend_fcall_info fci;
 	zend_error_handling error_handling;
 	zval args[3], retval, callable;
-	zend_resource *res;
-	bool temporary;
 	zend_result rc;
 
-	res = fiberio_waiter_res_get(sock, fd, &temporary);
-	if (res == NULL) {
-		return false;
-	}
-
-	ZVAL_RES(&args[0], res);
+	ZVAL_COPY_VALUE(&args[0], stream_arg);
 	ZVAL_LONG(&args[1], events);
 	if (timeout != NULL) {
 		ZVAL_DOUBLE(&args[2], (double) timeout->tv_sec + (double) timeout->tv_usec / 1000000.0);
@@ -278,31 +274,48 @@ static bool fiberio_call_waiter(php_stream *stream, fiberio_sock *sock, int park
 	 * could leave EH_THROW on for good. The waiter and whatever runs while
 	 * we are suspended get EH_NORMAL; our mode comes back on resume. */
 	zend_replace_error_handling(EH_NORMAL, NULL, &error_handling);
-
-	fiberio_park(stream, sock, park);
 	rc = zend_call_function(&fci, &fcc);
-	/* fclose() was refused while parked, so stream and sock are alive. A
-	 * C-level close from another fiber (a shared PDO connection) is not
-	 * covered; see the README. */
-	fiberio_unpark(stream, sock, park);
-
 	zend_restore_error_handling(&error_handling);
 
 	zval_ptr_dtor(&callable);
-
-	if (temporary) {
-		fiberio_res_drop(res);
-	}
 
 	if (rc != SUCCESS || EG(exception) != NULL) {
 		zval_ptr_dtor(&retval);
 		errno = ECANCELED;
 		*result = FIBERIO_WAIT_ABORTED;
-		return true;
+		return;
 	}
 
 	*result = zend_is_true(&retval) ? FIBERIO_WAIT_READY : FIBERIO_WAIT_TIMEOUT;
 	zval_ptr_dtor(&retval);
+}
+
+/* Calls the waiter for a fiberio stream. Returns false when no waiter
+ * resource could be built, in which case the caller falls back to poll(). */
+static bool fiberio_call_waiter(php_stream *stream, fiberio_sock *sock, int park,
+		php_socket_t fd, int events, struct timeval *timeout, fiberio_wait_result *result)
+{
+	zend_resource *res;
+	zval stream_arg;
+	bool temporary;
+
+	res = fiberio_waiter_res_get(sock, fd, &temporary);
+	if (res == NULL) {
+		return false;
+	}
+
+	ZVAL_RES(&stream_arg, res);
+
+	fiberio_park(stream, sock, park);
+	fiberio_invoke_waiter(&stream_arg, events, timeout, result);
+	/* fclose() was refused while parked, so stream and sock are alive. A
+	 * C-level close from another fiber (a shared PDO connection) is not
+	 * covered; see the README. */
+	fiberio_unpark(stream, sock, park);
+
+	if (temporary) {
+		fiberio_res_drop(res);
+	}
 
 	return true;
 }
@@ -373,6 +386,73 @@ fiberio_wait_result fiberio_wait(php_stream *stream, fiberio_sock *sock, int par
 
 	return fiberio_poll(fd, poll_events, timeout);
 }
+
+/* Waits for a plain descriptor that has no fiberio stream (a resolver pipe,
+ * for example). Inside a fiber the waiter gets a temporary resource wrapping
+ * dup(fd), dropped right after; elsewhere, or when that resource cannot be
+ * built, this blocks in poll() like the stock code would. */
+fiberio_wait_result fiberio_wait_fd(php_socket_t fd, int events, struct timeval *timeout)
+{
+	int poll_events = 0;
+	fiberio_wait_result result;
+	php_socket_t dupfd;
+	php_stream *ws;
+	zval stream_arg;
+
+	if (timeout != NULL && timeout->tv_sec < 0) {
+		timeout = NULL;
+	}
+	if (events & FIBERIO_READABLE) {
+		poll_events |= PHP_POLLREADABLE;
+	}
+	if (events & FIBERIO_WRITABLE) {
+		poll_events |= POLLOUT;
+	}
+
+	if (fiberio_can_call_waiter()) {
+		dupfd = dup(fd);
+		if (dupfd >= 0) {
+			ws = php_stream_sock_open_from_socket(dupfd, NULL);
+			if (ws == NULL) {
+				close(dupfd);
+			} else {
+				zend_resource *res = ws->res;
+
+				ZVAL_RES(&stream_arg, res);
+				fiberio_invoke_waiter(&stream_arg, events, timeout, &result);
+				fiberio_res_drop(res);
+				return result;
+			}
+		}
+	}
+
+	return fiberio_poll(fd, poll_events, timeout);
+}
+
+/* Parks the current fiber for timeout (NULL: until woken) by calling the
+ * waiter as $waiter(null, 0, $timeout). UNAVAILABLE means no waiter may run
+ * here and the caller must take its stock blocking path. */
+fiberio_timer_result fiberio_wait_timer(struct timeval *timeout)
+{
+	fiberio_wait_result result;
+	zval stream_arg;
+
+	if (!fiberio_can_call_waiter()) {
+		return FIBERIO_TIMER_UNAVAILABLE;
+	}
+
+	ZVAL_NULL(&stream_arg);
+	fiberio_invoke_waiter(&stream_arg, 0, timeout, &result);
+
+	switch (result) {
+		case FIBERIO_WAIT_READY:
+			return FIBERIO_TIMER_WOKEN;
+		case FIBERIO_WAIT_ABORTED:
+			return FIBERIO_TIMER_ABORTED;
+		default:
+			return FIBERIO_TIMER_ELAPSED;
+	}
+}
 /* }}} */
 
 /* {{{ Userland API */
@@ -383,10 +463,18 @@ ZEND_FUNCTION(FiberIo_enable)
 	zend_fcall_info_cache fcc;
 	zval closure, old;
 	char *error = NULL;
+	zend_long hooks = FIBERIO_HOOK_ALL;
 
-	ZEND_PARSE_PARAMETERS_START(1, 1)
+	ZEND_PARSE_PARAMETERS_START(1, 2)
 		Z_PARAM_FUNC(fci, fcc)
+		Z_PARAM_OPTIONAL
+		Z_PARAM_LONG(hooks)
 	ZEND_PARSE_PARAMETERS_END();
+
+	if (hooks & ~(zend_long) FIBERIO_HOOK_ALL) {
+		zend_argument_value_error(2, "must be a bitmask of FiberIo\\HOOK_* constants");
+		RETURN_THROWS();
+	}
 
 #ifdef ZTS
 	/* The transport registry is process wide; swapping it from one thread
@@ -440,6 +528,7 @@ ZEND_FUNCTION(FiberIo_enable)
 	ZVAL_COPY_VALUE(&old, &FIBERIO_G(waiter));
 	ZVAL_COPY_VALUE(&FIBERIO_G(waiter), &closure);
 	FIBERIO_G(waiter_fcc) = fcc;
+	FIBERIO_G(hooks) = hooks;
 	zval_ptr_dtor(&old);
 }
 
@@ -470,6 +559,7 @@ static PHP_GINIT_FUNCTION(fiberio)
 	fiberio_globals->saved_tcp = NULL;
 	fiberio_globals->saved_unix = NULL;
 	fiberio_globals->enabled = false;
+	fiberio_globals->hooks = 0;
 }
 
 PHP_MINIT_FUNCTION(fiberio)

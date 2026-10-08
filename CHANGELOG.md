@@ -5,6 +5,22 @@ All notable changes to this project go here. Format follows
 once the project hits 1.0; until then, breaking changes can land in any 0.x
 minor and are called out in the entry.
 
+## [Unreleased]
+
+### Added
+
+- `FiberIo\enable(callable $waiter, int $hooks = FiberIo\HOOK_ALL)` and the
+  `FiberIo\HOOK_SLEEP`, `FiberIo\HOOK_DNS`, `FiberIo\HOOK_SSL` and
+  `FiberIo\HOOK_ALL` bits selecting the optional hooks.
+
+### Changed
+
+- Waiter contract: besides socket waits, the waiter can now be called for a
+  timer as `$waiter(null, 0, float $timeout)`. It must return false once the
+  timeout elapsed and true when woken early. Waiters that type the first
+  parameter as a non-nullable resource, or that pass it to an event loop
+  unconditionally, need updating; `FiberIo\RevoltWaiter` already handles it.
+
 ## [0.1.0] - 2026-10-08
 
 ### Added

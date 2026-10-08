@@ -7,13 +7,17 @@
  */
 final class TestLoop
 {
-    /** @var array<int, array{0: resource, 1: int, 2: ?float, 3: WeakReference, 4: int}> */
+    /** @var array<int, array{0: resource|null, 1: int, 2: ?float, 3: WeakReference, 4: int}> */
     public static array $waits = [];
     public static int $calls = 0;
     /** @var list<?float> */
     public static array $timeouts = [];
     private static int $seq = 0;
 
+    /**
+     * @param resource|null $stream null (with $events 0) for a timer wait,
+     *                              resumed with false once $timeout elapsed.
+     */
     public static function waiter($stream, int $events, ?float $timeout): bool
     {
         self::$calls++;
@@ -65,6 +69,9 @@ final class TestLoop
     {
         $read = $write = [];
         foreach (self::$waits as $id => [$stream, $events]) {
+            if ($stream === null) {
+                continue; // timer wait, resumed by its deadline below
+            }
             if ($events & FiberIo\READABLE) {
                 $read[$id] = $stream;
             }

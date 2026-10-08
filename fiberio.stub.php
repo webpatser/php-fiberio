@@ -23,14 +23,50 @@ namespace FiberIo {
     const WRITABLE = UNKNOWN;
 
     /**
+     * Hook bit for enable(): park the fiber instead of blocking in sleep(),
+     * usleep(), time_nanosleep() and time_sleep_until().
+     *
+     * @var int
+     * @cvalue FIBERIO_HOOK_SLEEP
+     */
+    const HOOK_SLEEP = UNKNOWN;
+
+    /**
+     * Hook bit for enable(): resolve host names off the main thread.
+     *
+     * @var int
+     * @cvalue FIBERIO_HOOK_DNS
+     */
+    const HOOK_DNS = UNKNOWN;
+
+    /**
+     * Hook bit for enable(): also hook the ssl:// and tls:// transports.
+     *
+     * @var int
+     * @cvalue FIBERIO_HOOK_SSL
+     */
+    const HOOK_SSL = UNKNOWN;
+
+    /**
+     * All hook bits.
+     *
+     * @var int
+     * @cvalue FIBERIO_HOOK_ALL
+     */
+    const HOOK_ALL = UNKNOWN;
+
+    /**
      * Replace the tcp:// and unix:// stream transports with fiber-aware ones.
      *
-     * The waiter is called as `$waiter(resource $stream, int $events, ?float $timeout): bool`
+     * The waiter is called as `$waiter(?resource $stream, int $events, ?float $timeout): bool`
      * whenever a socket operation would block inside a live fiber. It must suspend the
      * current fiber until the stream is ready (return true) or the timeout expires
-     * (return false). Calling enable() again only swaps the waiter.
+     * (return false). A timer wait passes a null stream and events 0: return false
+     * once the timeout elapsed, true when woken early. $hooks is a bitmask of the
+     * HOOK_* constants selecting the optional hooks. Calling enable() again swaps
+     * the waiter and the hooks.
      */
-    function enable(callable $waiter): void {}
+    function enable(callable $waiter, int $hooks = \FiberIo\HOOK_ALL): void {}
 
     /**
      * Restore the transports that were active before enable(). Streams opened while
