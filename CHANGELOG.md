@@ -38,6 +38,13 @@ minor and are called out in the entry.
   operation does. `fclose()` of a parked stream is refused with a warning.
 - `enable()` accepts any callable in the caller's scope (including private
   methods) and resolves it once into a Closure.
+- The waiter, and every fiber that runs while one is parked, sees
+  `EH_NORMAL` error handling. A caller parked inside an `EH_THROW` region
+  (the PDO constructor during connect, `SplFileObject` over `http://`)
+  gets its own mode back on resume, also when the waiter throws. Before,
+  that region leaked into other fibers (warnings became exceptions,
+  `set_error_handler()` was bypassed), and overlapping connects could
+  leave `EH_THROW` on for the rest of the request.
 
 ### Notes
 

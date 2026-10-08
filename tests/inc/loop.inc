@@ -125,3 +125,30 @@ function tcp_pair(): array
 
     return [$client, $server];
 }
+
+/**
+ * Raises E_USER_WARNING and a failed fopen() under a fresh error handler.
+ * Returns "handler" when both reached it, or what was thrown instead (an
+ * EH_THROW region leaking in from a parked fiber turns them into exceptions
+ * and bypasses the handler).
+ */
+function eh_probe(): string
+{
+    $seen = 0;
+    set_error_handler(function () use (&$seen): bool {
+        $seen++;
+
+        return true;
+    });
+    try {
+        trigger_error('probe', E_USER_WARNING);
+        fopen('/nonexistent/fiberio-probe', 'r');
+        $out = $seen === 2 ? 'handler' : "handler saw $seen of 2";
+    } catch (Throwable $e) {
+        $out = 'thrown ' . $e::class;
+    } finally {
+        restore_error_handler();
+    }
+
+    return $out;
+}

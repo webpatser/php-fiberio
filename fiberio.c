@@ -237,6 +237,7 @@ static bool fiberio_call_waiter(php_stream *stream, fiberio_sock *sock, int park
 {
 	zend_fcall_info_cache fcc;
 	zend_fcall_info fci;
+	zend_error_handling error_handling;
 	zval args[3], retval, callable;
 	zend_resource *res;
 	bool temporary;
@@ -269,12 +270,23 @@ static bool fiberio_call_waiter(php_stream *stream, fiberio_sock *sock, int park
 	fci.param_count = 3;
 	fci.named_params = NULL;
 
+	/* The error handling mode is process wide, not per fiber. A caller in
+	 * an EH_THROW region (the PDO constructor, SplFileObject) would hand it
+	 * to every fiber that runs while this one is parked: their warnings
+	 * become exceptions and set_error_handler() is bypassed. Overlapping
+	 * regions would each restore what they saw on entry, so the last one
+	 * could leave EH_THROW on for good. The waiter and whatever runs while
+	 * we are suspended get EH_NORMAL; our mode comes back on resume. */
+	zend_replace_error_handling(EH_NORMAL, NULL, &error_handling);
+
 	fiberio_park(stream, sock, park);
 	rc = zend_call_function(&fci, &fcc);
 	/* fclose() was refused while parked, so stream and sock are alive. A
 	 * C-level close from another fiber (a shared PDO connection) is not
 	 * covered; see the README. */
 	fiberio_unpark(stream, sock, park);
+
+	zend_restore_error_handling(&error_handling);
 
 	zval_ptr_dtor(&callable);
 

@@ -485,3 +485,29 @@ function fiberio_tls_verify(string $server, bool $hook, string $ca): array
 
     return $result;
 }
+
+/**
+ * Error handling isolation: $n fibers connect at once. The PDO constructor
+ * runs in an EH_THROW region and parks in the waiter mid-connect. Returns
+ * [connections opened, probes while connects were parked, probe after].
+ */
+function fiberio_connect_error_handling(string $server, int $n): array
+{
+    FiberIo\enable(TestLoop::waiter(...));
+    $pdos = [];
+    $fibers = [];
+    for ($i = 0; $i < $n; $i++) {
+        $fibers[] = new Fiber(function () use ($server, &$pdos): void {
+            $pdos[] = fiberio_pdo($server);
+        });
+    }
+    $during = [];
+    TestLoop::run($fibers, 15.0, function () use (&$during): void {
+        if (TestLoop::$waits !== []) {
+            $during[] = eh_probe();
+        }
+    });
+    FiberIo\disable();
+
+    return [count($pdos), array_values(array_unique($during)), count($during) > 0, eh_probe()];
+}
