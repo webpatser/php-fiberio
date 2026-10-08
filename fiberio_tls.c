@@ -1589,6 +1589,34 @@ bool fiberio_tls_available(void)
 		&& zend_hash_str_exists(&module_registry, "openssl", sizeof("openssl") - 1);
 }
 
+/* Whether the tlsv1.x transport for method exists in this OpenSSL build,
+ * as xp_ssl.c's HAVE_TLS11/12/13 checks (tlsv1.0 and ssl/tls always do). */
+bool fiberio_tls_method_supported(zend_long method)
+{
+	switch (method & ~FIO_CRYPTO_IS_CLIENT) {
+		case FIO_CRYPTO_METHOD_TLSv1_1:
+#ifdef FIO_HAVE_TLS11
+			return true;
+#else
+			return false;
+#endif
+		case FIO_CRYPTO_METHOD_TLSv1_2:
+#ifdef FIO_HAVE_TLS12
+			return true;
+#else
+			return false;
+#endif
+		case FIO_CRYPTO_METHOD_TLSv1_3:
+#ifdef FIO_HAVE_TLS13
+			return true;
+#else
+			return false;
+#endif
+		default:
+			return true;
+	}
+}
+
 bool fiberio_tls_active(const fiberio_sock *sock)
 {
 	return sock->tls != NULL && sock->tls->active;
@@ -1891,6 +1919,11 @@ const char *fiberio_tls_version(void)
  * like a stock PHP build without ext/openssl. */
 
 bool fiberio_tls_available(void)
+{
+	return false;
+}
+
+bool fiberio_tls_method_supported(zend_long method)
 {
 	return false;
 }

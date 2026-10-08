@@ -951,6 +951,8 @@ static inline int fiberio_tcp_accept(php_stream *stream, fiberio_sock *sock,
 		clisockdata->persistent = false;
 		clisockdata->tls = NULL;
 		clisockdata->url_name = NULL;
+		clisockdata->crypto_method = 0;
+		clisockdata->enable_on_connect = false;
 		clisockdata->parked = FIBERIO_PARK_NONE;
 		clisockdata->park_depth = 0;
 		clisockdata->park_saved_nofclose = false;
@@ -986,6 +988,25 @@ static int fiberio_tcp_set_option(php_stream *stream, int option, int value, voi
 			case STREAM_XPORT_OP_CONNECT:
 			case STREAM_XPORT_OP_CONNECT_ASYNC:
 				xparam->outputs.returncode = fiberio_tcp_connect(stream, sock, xparam);
+
+				/* xp_ssl.c php_openssl_sockop_set_option(): ssl:// and friends
+				 * run the handshake right after the connect. */
+				if (sock->enable_on_connect
+					&& (xparam->outputs.returncode == 0
+						|| (xparam->op == STREAM_XPORT_OP_CONNECT_ASYNC
+							&& xparam->outputs.returncode == 1
+							&& xparam->outputs.error_code == EINPROGRESS))
+				) {
+					if (php_stream_xport_crypto_setup(stream, sock->crypto_method, NULL) < 0
+						|| php_stream_xport_crypto_enable(stream, 1) < 0
+					) {
+						/* A throwing waiter already reports the failure. */
+						if (!EG(exception)) {
+							php_error_docref(NULL, E_WARNING, "Failed to enable crypto");
+						}
+						xparam->outputs.returncode = -1;
+					}
+				}
 				return PHP_STREAM_OPTION_RETURN_OK;
 
 			case STREAM_XPORT_OP_BIND:
@@ -1027,6 +1048,32 @@ static const php_stream_ops fiberio_unix_ops = {
 	fiberio_tcp_set_option,
 };
 
+static int fiberio_xport_index(const char *proto, size_t protolen)
+{
+	for (int i = 0; i < FIBERIO_XPORT_COUNT; i++) {
+		if (protolen == fiberio_xports[i].len && memcmp(proto, fiberio_xports[i].name, protolen) == 0) {
+			return i;
+		}
+	}
+	return -1;
+}
+
+/*
+ * ssl://, tls:// and tlsv1.x:// streams use fiberio_tcp_ops too, so their
+ * stream_type is "tcp_socket/fiberio" where stock reports "tcp_socket/ssl".
+ * Checked against php-src PHP-8.5: nothing compares a stream against the
+ * "tcp_socket/ssl" label. The only ops identity checks are
+ *  - xp_ssl.c php_openssl_setup_crypto(): a "session_stream" must have
+ *    php_openssl_socket_ops. fiberio_tls_setup() accepts fiberio tcp streams
+ *    there instead; mixing a fiberio stream with a stock ssl stream as the
+ *    session source gives "Supplied session stream must be an SSL enabled
+ *    stream" (a persistent ssl:// stream is stock, see below).
+ *  - ext/sockets socket_import_stream(): PHP_STREAM_IS_SOCKET, Windows only,
+ *    and stock ssl streams fail it as well.
+ *  - mysqlnd_auth.c compares the label with "unix_socket" (not ssl related;
+ *    unix_socket/fiberio already differs there).
+ * Everything else uses the label for messages only (cast.c, posix.c).
+ */
 php_stream *fiberio_socket_factory(const char *proto, size_t protolen,
 		const char *resourcename, size_t resourcenamelen,
 		const char *persistent_id, int options, int flags,
@@ -1034,29 +1081,54 @@ php_stream *fiberio_socket_factory(const char *proto, size_t protolen,
 		php_stream_context *context STREAMS_DC)
 {
 	const php_stream_ops *ops;
+	php_stream_transport_factory saved;
 	fiberio_sock *sock;
 	php_stream *stream;
 	bool persistent = persistent_id != NULL;
+	zend_long crypto_method = 0;
+	bool stock = persistent;
+	int idx = fiberio_xport_index(proto, protolen);
 
-	if (protolen == sizeof("tcp") - 1 && strncmp(proto, "tcp", protolen) == 0) {
-		ops = &fiberio_tcp_ops;
-	} else if (protolen == sizeof("unix") - 1 && strncmp(proto, "unix", protolen) == 0) {
-		ops = &fiberio_unix_ops;
-	} else {
-		/* only registered for tcp and unix */
+	if (idx < 0) {
+		/* only registered for the fiberio_xports[] names */
 		return NULL;
 	}
 
-	if (persistent) {
+	ops = idx == FIBERIO_XPORT_UNIX ? &fiberio_unix_ops : &fiberio_tcp_ops;
+	saved = FIBERIO_G(saved)[idx];
+
+	if (fiberio_xports[idx].crypto_method != 0) {
+		/* Crypto transports only as a client and with the hook on; servers
+		 * need server-side TLS, which fiberio_tls.c does not do. */
+		stock = stock
+			|| (flags & STREAM_XPORT_SERVER)
+			|| !(FIBERIO_G(hooks) & FIBERIO_HOOK_SSL)
+			|| !fiberio_tls_available();
+
+		crypto_method = fiberio_xports[idx].crypto_method;
+		if (idx == FIBERIO_XPORT_SSL || idx == FIBERIO_XPORT_TLS) {
+			/* php_openssl_get_crypto_method() */
+			zval *val;
+
+			if (context && (val = php_stream_context_get_option(context, "ssl", "crypto_method")) != NULL) {
+				crypto_method = zval_get_long(val);
+				crypto_method |= (1 << 0); /* STREAM_CRYPTO_IS_CLIENT (xp_ssl.c) */
+			}
+		}
+	}
+
+	if (stock) {
 		/* A persistent stream outlives the request, and with it the hook:
 		 * a later request with the hook off would still run fiberio's ops.
-		 * Hand it to the transport that was registered before enable(). */
-		php_stream_transport_factory saved = ops == &fiberio_tcp_ops
-			? FIBERIO_G(saved_tcp) : FIBERIO_G(saved_unix);
-
+		 * Hand it (and whatever else fiberio does not take) to the transport
+		 * that was registered before enable(). */
 		if (saved != NULL && saved != fiberio_socket_factory) {
 			return saved(proto, protolen, resourcename, resourcenamelen, persistent_id,
 					options, flags, timeout, context STREAMS_REL_CC);
+		}
+		if (crypto_method != 0) {
+			/* never swapped without a saved factory; be safe */
+			return NULL;
 		}
 	}
 
@@ -1081,6 +1153,8 @@ php_stream *fiberio_socket_factory(const char *proto, size_t protolen,
 		sock->connect_timeout.tv_sec = FG(default_socket_timeout);
 		sock->connect_timeout.tv_usec = 0;
 	}
+	sock->crypto_method = crypto_method;
+	sock->enable_on_connect = crypto_method != 0;
 
 	stream = php_stream_alloc_rel(ops, sock, persistent_id, "r+");
 

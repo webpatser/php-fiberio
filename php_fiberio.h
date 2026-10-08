@@ -80,7 +80,33 @@ typedef struct {
 	char *url_name;
 	/* The connect timeout, which bounds the TLS handshake (xp_ssl.c). */
 	struct timeval connect_timeout;
+	/* ssl://, tls:// and tlsv1.x://: the STREAM_CRYPTO_METHOD_* the factory
+	 * picked and whether a successful connect enables crypto (xp_ssl.c
+	 * sslsock->method / enable_on_connect). 0 / false for tcp and unix. */
+	zend_long crypto_method;
+	bool enable_on_connect;
 } fiberio_sock;
+
+/* Transports fiberio can take over, in the order of fiberio_xports[]. */
+#define FIBERIO_XPORT_TCP     0
+#define FIBERIO_XPORT_UNIX    1
+#define FIBERIO_XPORT_SSL     2
+#define FIBERIO_XPORT_TLS     3
+#define FIBERIO_XPORT_TLS10   4
+#define FIBERIO_XPORT_TLS11   5
+#define FIBERIO_XPORT_TLS12   6
+#define FIBERIO_XPORT_TLS13   7
+#define FIBERIO_XPORT_COUNT   8
+
+typedef struct {
+	const char *name;
+	size_t len;
+	/* STREAM_CRYPTO_METHOD_* for the crypto transports (the default for
+	 * ssl/tls, which ssl.crypto_method overrides), 0 for tcp and unix. */
+	zend_long crypto_method;
+} fiberio_xport;
+
+extern const fiberio_xport fiberio_xports[FIBERIO_XPORT_COUNT];
 
 ZEND_BEGIN_MODULE_GLOBALS(fiberio)
 	/* The userland waiter as a Closure, IS_UNDEF while disabled, and its
@@ -88,9 +114,9 @@ ZEND_BEGIN_MODULE_GLOBALS(fiberio)
 	 * the Closure held by waiter). */
 	zval waiter;
 	zend_fcall_info_cache waiter_fcc;
-	/* Factories that were registered for tcp and unix before enable(). */
-	php_stream_transport_factory saved_tcp;
-	php_stream_transport_factory saved_unix;
+	/* The factory each fiberio_xports[] name had before enable() swapped
+	 * it, NULL while that name is not swapped. */
+	php_stream_transport_factory saved[FIBERIO_XPORT_COUNT];
 	bool enabled;
 	/* FIBERIO_HOOK_* bits passed to enable(), 0 while disabled. */
 	zend_long hooks;
@@ -128,6 +154,7 @@ void fiberio_tls_minit(void);
 void fiberio_tls_mshutdown(void);
 const char *fiberio_tls_version(void);
 bool fiberio_tls_available(void);
+bool fiberio_tls_method_supported(zend_long method);
 bool fiberio_tls_active(const fiberio_sock *sock);
 char *fiberio_tls_url_name(const char *resourcename, size_t resourcenamelen,
 		bool persistent, php_stream_context *context);

@@ -32,36 +32,77 @@ ZEND_DECLARE_MODULE_GLOBALS(fiberio)
 /* {{{ Transport swap
  *
  * The transport registry is a plain HashTable of factory function pointers.
- * enable() overwrites the pointer stored under "tcp" and "unix" in place and
- * remembers the previous one (openssl's factory for tcp when openssl is
- * loaded); disable() and RSHUTDOWN put it back. The hash keys are never
- * touched, so nothing is allocated or freed and, with the hook off, the
- * registry is exactly what stock PHP registered. */
+ * enable() overwrites the pointer stored under each fiberio_xports[] name in
+ * place and remembers the previous one (openssl's factory for tcp and the
+ * crypto transports when openssl is loaded); disable() and RSHUTDOWN put it
+ * back. The hash keys are never touched, so nothing is allocated or freed
+ * and, with the hook off, the registry is exactly what stock PHP registered.
+ *
+ * ext/openssl registers its transports in its MINIT (fiberio loads after it,
+ * see fiberio_deps), while the hooks are only known at enable() time, so the
+ * crypto names are swapped there: only when registered, when fiberio's TLS
+ * layer is available, when the version is compiled into the OpenSSL library
+ * (otherwise the stock factory keeps its own "not compiled into" warning)
+ * and with FIBERIO_HOOK_SSL. The factory checks the hook again and hands
+ * anything it does not take to the saved stock factory. */
 
-static void fiberio_swap_in(const char *proto, size_t len, php_stream_transport_factory *saved)
+const fiberio_xport fiberio_xports[FIBERIO_XPORT_COUNT] = {
+	[FIBERIO_XPORT_TCP]   = {"tcp", sizeof("tcp") - 1, 0},
+	[FIBERIO_XPORT_UNIX]  = {"unix", sizeof("unix") - 1, 0},
+	/* xp_ssl.c php_openssl_ssl_socket_factory() */
+	[FIBERIO_XPORT_SSL]   = {"ssl", sizeof("ssl") - 1, STREAM_CRYPTO_METHOD_TLS_ANY_CLIENT},
+	[FIBERIO_XPORT_TLS]   = {"tls", sizeof("tls") - 1, STREAM_CRYPTO_METHOD_TLS_ANY_CLIENT},
+	[FIBERIO_XPORT_TLS10] = {"tlsv1.0", sizeof("tlsv1.0") - 1, STREAM_CRYPTO_METHOD_TLSv1_0_CLIENT},
+	[FIBERIO_XPORT_TLS11] = {"tlsv1.1", sizeof("tlsv1.1") - 1, STREAM_CRYPTO_METHOD_TLSv1_1_CLIENT},
+	[FIBERIO_XPORT_TLS12] = {"tlsv1.2", sizeof("tlsv1.2") - 1, STREAM_CRYPTO_METHOD_TLSv1_2_CLIENT},
+	[FIBERIO_XPORT_TLS13] = {"tlsv1.3", sizeof("tlsv1.3") - 1, STREAM_CRYPTO_METHOD_TLSv1_3_CLIENT},
+};
+
+static void fiberio_swap_in(int idx)
 {
-	zval *zv = zend_hash_str_find(php_stream_xport_get_hash(), proto, len);
+	zval *zv = zend_hash_str_find(php_stream_xport_get_hash(), fiberio_xports[idx].name, fiberio_xports[idx].len);
 
-	*saved = NULL;
-	if (zv == NULL) {
+	if (zv == NULL || Z_PTR_P(zv) == (void *) fiberio_socket_factory) {
+		/* not registered, or already ours (saved[] keeps the original) */
 		return;
 	}
-	if (Z_PTR_P(zv) != (void *) fiberio_socket_factory) {
-		*saved = (php_stream_transport_factory) Z_PTR_P(zv);
-		Z_PTR_P(zv) = (void *) fiberio_socket_factory;
-	}
+	FIBERIO_G(saved)[idx] = (php_stream_transport_factory) Z_PTR_P(zv);
+	Z_PTR_P(zv) = (void *) fiberio_socket_factory;
 }
 
-static void fiberio_swap_out(const char *proto, size_t len, php_stream_transport_factory *saved)
+static void fiberio_swap_out(int idx)
 {
-	zval *zv = zend_hash_str_find(php_stream_xport_get_hash(), proto, len);
+	zval *zv = zend_hash_str_find(php_stream_xport_get_hash(), fiberio_xports[idx].name, fiberio_xports[idx].len);
+	php_stream_transport_factory saved = FIBERIO_G(saved)[idx];
 
 	/* Only restore when the slot still holds our factory: if something else
 	 * replaced it after enable(), leave that alone. */
-	if (zv != NULL && *saved != NULL && Z_PTR_P(zv) == (void *) fiberio_socket_factory) {
-		Z_PTR_P(zv) = (void *) *saved;
+	if (zv != NULL && saved != NULL && Z_PTR_P(zv) == (void *) fiberio_socket_factory) {
+		Z_PTR_P(zv) = (void *) saved;
 	}
-	*saved = NULL;
+	FIBERIO_G(saved)[idx] = NULL;
+}
+
+/* Whether enable() with these hooks takes over fiberio_xports[idx]. */
+static bool fiberio_xport_wanted(int idx, zend_long hooks)
+{
+	if (fiberio_xports[idx].crypto_method == 0) {
+		return true;
+	}
+	return (hooks & FIBERIO_HOOK_SSL)
+		&& fiberio_tls_available()
+		&& fiberio_tls_method_supported(fiberio_xports[idx].crypto_method);
+}
+
+static void fiberio_swap_all(zend_long hooks)
+{
+	for (int i = 0; i < FIBERIO_XPORT_COUNT; i++) {
+		if (fiberio_xport_wanted(i, hooks)) {
+			fiberio_swap_in(i);
+		} else {
+			fiberio_swap_out(i);
+		}
+	}
 }
 
 static void fiberio_restore(void)
@@ -69,8 +110,9 @@ static void fiberio_restore(void)
 	zval old;
 
 	if (FIBERIO_G(enabled)) {
-		fiberio_swap_out("tcp", sizeof("tcp") - 1, &FIBERIO_G(saved_tcp));
-		fiberio_swap_out("unix", sizeof("unix") - 1, &FIBERIO_G(saved_unix));
+		for (int i = 0; i < FIBERIO_XPORT_COUNT; i++) {
+			fiberio_swap_out(i);
+		}
 		FIBERIO_G(enabled) = false;
 	}
 	FIBERIO_G(hooks) = 0;
@@ -520,10 +562,10 @@ ZEND_FUNCTION(FiberIo_enable)
 			zend_throw_error(NULL, "The tcp stream transport is not registered");
 			RETURN_THROWS();
 		}
-		fiberio_swap_in("tcp", sizeof("tcp") - 1, &FIBERIO_G(saved_tcp));
-		fiberio_swap_in("unix", sizeof("unix") - 1, &FIBERIO_G(saved_unix));
 		FIBERIO_G(enabled) = true;
 	}
+	/* Also on a repeated enable(): the crypto names follow the new hooks. */
+	fiberio_swap_all(hooks);
 
 	ZVAL_COPY_VALUE(&old, &FIBERIO_G(waiter));
 	ZVAL_COPY_VALUE(&FIBERIO_G(waiter), &closure);
@@ -556,8 +598,7 @@ static PHP_GINIT_FUNCTION(fiberio)
 #endif
 	ZVAL_UNDEF(&fiberio_globals->waiter);
 	fiberio_globals->waiter_fcc = empty_fcall_info_cache;
-	fiberio_globals->saved_tcp = NULL;
-	fiberio_globals->saved_unix = NULL;
+	memset(fiberio_globals->saved, 0, sizeof(fiberio_globals->saved));
 	fiberio_globals->enabled = false;
 	fiberio_globals->hooks = 0;
 }
@@ -590,7 +631,8 @@ PHP_MINFO_FUNCTION(fiberio)
 	php_info_print_table_start();
 	php_info_print_table_header(2, "fiberio support", "enabled");
 	php_info_print_table_row(2, "version", PHP_FIBERIO_VERSION);
-	php_info_print_table_row(2, "transports", "tcp, unix");
+	php_info_print_table_row(2, "transports", fiberio_tls_available()
+		? "tcp, unix, ssl, tls, tlsv1.0, tlsv1.1, tlsv1.2, tlsv1.3" : "tcp, unix");
 	php_info_print_table_row(2, "hook active", FIBERIO_G(enabled) ? "yes" : "no");
 	if (fiberio_tls_version() != NULL) {
 		php_info_print_table_row(2, "TLS", fiberio_tls_available() ? "enabled" : "disabled (ext/openssl not loaded)");

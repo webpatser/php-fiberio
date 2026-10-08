@@ -34,16 +34,16 @@ function tls_skip_reason(): ?string
     return null;
 }
 
-/** Writes a self-signed certificate (CN=fiberio.test). Returns [pem, ca]. */
-function tls_make_cert(): array
+/** Writes a self-signed certificate (CN=$cn). Returns [pem, ca]. */
+function tls_make_cert(string $cn = 'fiberio.test'): array
 {
-    static $files = null;
-    if ($files !== null) {
-        return $files;
+    static $files = [];
+    if (isset($files[$cn])) {
+        return $files[$cn];
     }
 
     $key = openssl_pkey_new(['private_key_type' => OPENSSL_KEYTYPE_EC, 'curve_name' => 'prime256v1']);
-    $csr = openssl_csr_new(['commonName' => 'fiberio.test'], $key, ['digest_alg' => 'sha256']);
+    $csr = openssl_csr_new(['commonName' => $cn], $key, ['digest_alg' => 'sha256']);
     $x509 = openssl_csr_sign($csr, null, $key, 2, ['digest_alg' => 'sha256'], random_int(1, PHP_INT_MAX));
     openssl_x509_export($x509, $certPem);
     openssl_pkey_export($key, $keyPem);
@@ -56,7 +56,7 @@ function tls_make_cert(): array
         @unlink("$base.crt");
     });
 
-    return $files = ["$base.pem", "$base.crt"];
+    return $files[$cn] = ["$base.pem", "$base.crt"];
 }
 
 final class TlsServer
@@ -65,11 +65,16 @@ final class TlsServer
     private $proc = null;
     private array $pipes = [];
 
-    public function __construct()
+    /** @param bool $sni also serve CN=sni.test to clients sending SNI "sni.test" */
+    public function __construct(bool $sni = false)
     {
         [$pem] = tls_make_cert();
+        $cmd = [PHP_BINARY, '-n', __DIR__ . '/tls_server.inc', $pem];
+        if ($sni) {
+            $cmd[] = tls_make_cert('sni.test')[0];
+        }
         $this->proc = proc_open(
-            [PHP_BINARY, '-n', __DIR__ . '/tls_server.inc', $pem],
+            $cmd,
             [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
             $this->pipes,
         );
@@ -134,6 +139,23 @@ function tls_client(string $addr, array $ssl, bool $blocking = true): array
         }
 
         return ['stream' => $s, 'crypto' => $r, 'warnings' => $warnings];
+    } finally {
+        restore_error_handler();
+    }
+}
+
+/**
+ * Runs $fn with every warning recorded. Returns [result, list<string>].
+ */
+function tls_capture(Closure $fn): array
+{
+    $warnings = [];
+    set_error_handler(static function (int $no, string $str) use (&$warnings): bool {
+        $warnings[] = $str;
+        return true;
+    });
+    try {
+        return [$fn(), $warnings];
     } finally {
         restore_error_handler();
     }
