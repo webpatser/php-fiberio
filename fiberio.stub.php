@@ -56,6 +56,15 @@ namespace FiberIo {
     const HOOK_ALL = UNKNOWN;
 
     /**
+     * The hooks enable() uses when $hooks is omitted: HOOK_DNS | HOOK_SSL.
+     * HOOK_SLEEP is opt-in, since the timer calls it adds pass a null stream.
+     *
+     * @var int
+     * @cvalue FIBERIO_HOOK_DEFAULT
+     */
+    const HOOK_DEFAULT = UNKNOWN;
+
+    /**
      * Replace the tcp:// and unix:// stream transports with fiber-aware ones.
      *
      * The waiter is called as `$waiter(?resource $stream, int $events, ?float $timeout): bool`
@@ -63,10 +72,11 @@ namespace FiberIo {
      * current fiber until the stream is ready (return true) or the timeout expires
      * (return false). A timer wait passes a null stream and events 0: return false
      * once the timeout elapsed, true when woken early. $hooks is a bitmask of the
-     * HOOK_* constants selecting the optional hooks. Calling enable() again swaps
+     * HOOK_* constants selecting the optional hooks; it defaults to
+     * HOOK_DEFAULT (DNS and SSL), pass HOOK_ALL to also hook sleeps. Calling enable() again swaps
      * the waiter and the hooks.
      */
-    function enable(callable $waiter, int $hooks = \FiberIo\HOOK_ALL): void {}
+    function enable(callable $waiter, int $hooks = \FiberIo\HOOK_DEFAULT): void {}
 
     /**
      * Restore the transports that were active before enable(). Streams opened while

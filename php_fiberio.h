@@ -27,6 +27,9 @@ extern zend_module_entry fiberio_module_entry;
 #define FIBERIO_HOOK_DNS   2
 #define FIBERIO_HOOK_SSL   4
 #define FIBERIO_HOOK_ALL   (FIBERIO_HOOK_SLEEP | FIBERIO_HOOK_DNS | FIBERIO_HOOK_SSL)
+/* enable() without $hooks. HOOK_SLEEP is opt-in: a v0.1 waiter that always
+ * expects a stream resource would fail on a timer call. */
+#define FIBERIO_HOOK_DEFAULT (FIBERIO_HOOK_DNS | FIBERIO_HOOK_SSL)
 
 /* What a parked fiber is doing on a stream (fiberio_sock.parked). */
 #define FIBERIO_PARK_NONE  0
@@ -146,6 +149,8 @@ bool fiberio_can_call_waiter(void);
 bool fiberio_stream_busy(fiberio_sock *sock, int op);
 ssize_t fiberio_send_nowait(php_socket_t fd, const void *buf, size_t len, int flags);
 void fiberio_waiter_res_release(fiberio_sock *sock);
+php_socket_t fiberio_dup_cloexec(php_socket_t fd);
+void fiberio_monotonic_now(struct timeval *now);
 void fiberio_deadline(struct timeval *deadline, const struct timeval *timeout);
 bool fiberio_remaining(const struct timeval *deadline, struct timeval *remaining);
 
@@ -159,6 +164,7 @@ bool fiberio_is_tcp_stream(php_stream *stream);
 
 /* fiberio_sleep.c */
 void fiberio_sleep_minit(void);
+void fiberio_sleep_mshutdown(void);
 
 /* fiberio_dns.c */
 void fiberio_dns_minit(void);

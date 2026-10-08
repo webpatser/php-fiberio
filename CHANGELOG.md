@@ -9,9 +9,14 @@ minor and are called out in the entry.
 
 ### Added
 
-- `FiberIo\enable(callable $waiter, int $hooks = FiberIo\HOOK_ALL)` and the
-  `FiberIo\HOOK_SLEEP`, `FiberIo\HOOK_DNS`, `FiberIo\HOOK_SSL` and
-  `FiberIo\HOOK_ALL` bits selecting the optional hooks.
+- `FiberIo\enable(callable $waiter, int $hooks = FiberIo\HOOK_DEFAULT)` and
+  the `FiberIo\HOOK_SLEEP`, `FiberIo\HOOK_DNS`, `FiberIo\HOOK_SSL`,
+  `FiberIo\HOOK_ALL` and `FiberIo\HOOK_DEFAULT` bits selecting the optional
+  hooks. `HOOK_DEFAULT` is `HOOK_DNS | HOOK_SSL`: the sleep hook is opt-in,
+  pass `HOOK_ALL` (or include `HOOK_SLEEP`) to enable it.
+- `sleep()`, `usleep()`, `time_nanosleep()` and `time_sleep_until()` (float
+  or int timestamp) park the fiber with `HOOK_SLEEP`. The handlers are put
+  back at module shutdown when still ours.
 
 ### Changed
 
@@ -19,7 +24,24 @@ minor and are called out in the entry.
   timer as `$waiter(null, 0, float $timeout)`. It must return false once the
   timeout elapsed and true when woken early. Waiters that type the first
   parameter as a non-nullable resource, or that pass it to an event loop
-  unconditionally, need updating; `FiberIo\RevoltWaiter` already handles it.
+  unconditionally, need updating before they opt into `HOOK_SLEEP`;
+  `FiberIo\RevoltWaiter` already handles it. Timer calls only happen with
+  `HOOK_SLEEP`, which `enable($waiter)` without `$hooks` leaves off, so a
+  v0.1 call site keeps working unchanged. fledge-fiber passes `$hooks`
+  explicitly.
+- Deadlines (stream timeouts, connect timeouts, sleeps) run on
+  `CLOCK_MONOTONIC`, so a wall clock step neither cuts a wait short nor
+  stretches it. `time_sleep_until()` still targets wall clock time.
+- A waiter that keeps returning before a sleep's deadline is retried once;
+  after that the rest is slept blocking instead of spinning the CPU.
+- The descriptors handed to the waiter are duplicated with `FD_CLOEXEC`
+  (`F_DUPFD_CLOEXEC`), so child processes do not inherit them.
+
+### Fixed
+
+- A repeated `enable()` no longer overwrites the saved original transport
+  factory when another extension replaced fiberio's in between, so
+  `disable()` restores the true original.
 
 ## [0.1.0] - 2026-10-08
 

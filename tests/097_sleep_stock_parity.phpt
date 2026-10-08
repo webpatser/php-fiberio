@@ -39,7 +39,7 @@ set_error_handler(function ($no, $str) { echo "warning: $str\n"; return true; })
 probe('stock');
 
 // Enabled outside a fiber: no waiter may run.
-FiberIo\enable('TestLoop::waiter');
+FiberIo\enable('TestLoop::waiter', FiberIo\HOOK_ALL);
 probe('enabled, main');
 $t = microtime(true);
 usleep(100000);
@@ -56,7 +56,7 @@ $f->start();
 echo TestLoop::$calls === 0 ? "no waiter call\n" : "waiter called\n";
 
 // Hooked fiber: invalid arguments still take the stock path.
-FiberIo\enable('TestLoop::waiter');
+FiberIo\enable('TestLoop::waiter', FiberIo\HOOK_ALL);
 $f = new Fiber(function (): void {
     probe('fiber, hooked');
 });

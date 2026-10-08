@@ -14,7 +14,7 @@ FiberIo\enable(function ($stream, int $events, ?float $timeout) use (&$throw): b
         throw new RuntimeException('waiter failed');
     }
     return TestLoop::waiter($stream, $events, $timeout);
-});
+}, FiberIo\HOOK_ALL);
 
 $f = new Fiber(function () use (&$throw): void {
     foreach ([

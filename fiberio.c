@@ -11,6 +11,7 @@
 #endif
 
 #include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -66,7 +67,12 @@ static void fiberio_swap_in(int idx)
 		/* not registered, or already ours (saved[] keeps the original) */
 		return;
 	}
-	FIBERIO_G(saved)[idx] = (php_stream_transport_factory) Z_PTR_P(zv);
+	/* Only remember the factory when nothing is saved yet: if another
+	 * extension replaced ours after an earlier enable(), saved[] still holds
+	 * the true original and disable() must put that back. */
+	if (FIBERIO_G(saved)[idx] == NULL) {
+		FIBERIO_G(saved)[idx] = (php_stream_transport_factory) Z_PTR_P(zv);
+	}
 	Z_PTR_P(zv) = (void *) fiberio_socket_factory;
 }
 
@@ -126,6 +132,22 @@ static void fiberio_restore(void)
 }
 /* }}} */
 
+/* dup() with FD_CLOEXEC set atomically where the platform allows it, so a
+ * proc_open()/exec() child never inherits the waiter's copy of a socket. */
+php_socket_t fiberio_dup_cloexec(php_socket_t fd)
+{
+#ifdef F_DUPFD_CLOEXEC
+	return fcntl(fd, F_DUPFD_CLOEXEC, 0);
+#else
+	php_socket_t dupfd = dup(fd);
+
+	if (dupfd >= 0) {
+		(void) fcntl(dupfd, F_SETFD, FD_CLOEXEC);
+	}
+	return dupfd;
+#endif
+}
+
 /* {{{ Waiter resource
  *
  * The waiter gets its own stream resource wrapping dup(fd). mysqlnd strips
@@ -170,7 +192,7 @@ static zend_resource *fiberio_waiter_res_get(fiberio_sock *sock, php_socket_t fd
 		fiberio_waiter_res_release(sock);
 	}
 
-	dupfd = dup(fd);
+	dupfd = fiberio_dup_cloexec(fd);
 	if (dupfd < 0) {
 		return NULL;
 	}
@@ -362,11 +384,28 @@ static bool fiberio_call_waiter(php_stream *stream, fiberio_sock *sock, int park
 	return true;
 }
 
+/* Deadlines live on CLOCK_MONOTONIC: a wall clock step (NTP, an admin
+ * changing the date) must neither cut a wait short nor stretch it. Only
+ * fiberio_remaining() compares against them. */
+void fiberio_monotonic_now(struct timeval *now)
+{
+#ifdef CLOCK_MONOTONIC
+	struct timespec ts;
+
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+		now->tv_sec = ts.tv_sec;
+		now->tv_usec = (suseconds_t) (ts.tv_nsec / 1000);
+		return;
+	}
+#endif
+	gettimeofday(now, NULL);
+}
+
 void fiberio_deadline(struct timeval *deadline, const struct timeval *timeout)
 {
 	struct timeval now;
 
-	gettimeofday(&now, NULL);
+	fiberio_monotonic_now(&now);
 	timeradd(&now, timeout, deadline);
 }
 
@@ -375,7 +414,7 @@ bool fiberio_remaining(const struct timeval *deadline, struct timeval *remaining
 {
 	struct timeval now;
 
-	gettimeofday(&now, NULL);
+	fiberio_monotonic_now(&now);
 	if (!timercmp(&now, deadline, <)) {
 		remaining->tv_sec = 0;
 		remaining->tv_usec = 0;
@@ -452,7 +491,7 @@ fiberio_wait_result fiberio_wait_fd(php_socket_t fd, int events, struct timeval 
 	}
 
 	if (fiberio_can_call_waiter()) {
-		dupfd = dup(fd);
+		dupfd = fiberio_dup_cloexec(fd);
 		if (dupfd >= 0) {
 			ws = php_stream_sock_open_from_socket(dupfd, NULL);
 			if (ws == NULL) {
@@ -505,7 +544,7 @@ ZEND_FUNCTION(FiberIo_enable)
 	zend_fcall_info_cache fcc;
 	zval closure, old;
 	char *error = NULL;
-	zend_long hooks = FIBERIO_HOOK_ALL;
+	zend_long hooks = FIBERIO_HOOK_DEFAULT;
 
 	ZEND_PARSE_PARAMETERS_START(1, 2)
 		Z_PARAM_FUNC(fci, fcc)
@@ -619,6 +658,7 @@ PHP_MINIT_FUNCTION(fiberio)
 
 PHP_MSHUTDOWN_FUNCTION(fiberio)
 {
+	fiberio_sleep_mshutdown();
 	fiberio_dns_mshutdown();
 	fiberio_tls_mshutdown();
 
@@ -640,6 +680,7 @@ PHP_MINFO_FUNCTION(fiberio)
 	php_info_print_table_row(2, "transports", fiberio_tls_available()
 		? "tcp, unix, ssl, tls, tlsv1.0, tlsv1.1, tlsv1.2, tlsv1.3" : "tcp, unix");
 	php_info_print_table_row(2, "hook active", FIBERIO_G(enabled) ? "yes" : "no");
+	php_info_print_table_row(2, "sleep", "sleep, usleep, time_nanosleep, time_sleep_until (opt-in via HOOK_SLEEP)");
 	php_info_print_table_row(2, "DNS", "getaddrinfo in helper threads (gethostbyname, gethostbynamel, tcp:// connect)");
 #ifdef FIBERIO_TEST_DNS_DELAY_MS
 	{

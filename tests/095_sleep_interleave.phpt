@@ -8,7 +8,7 @@ fiberio
 <?php
 require __DIR__ . '/inc/loop.inc';
 
-FiberIo\enable('TestLoop::waiter');
+FiberIo\enable('TestLoop::waiter', FiberIo\HOOK_ALL);
 
 $cases = [
     'usleep' => fn () => usleep(300000),

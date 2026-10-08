@@ -14,7 +14,7 @@ FiberIo\enable(function ($stream, int $events, ?float $timeout) use (&$wake): bo
         return true; // woken early, immediately
     }
     return TestLoop::waiter($stream, $events, $timeout);
-});
+}, FiberIo\HOOK_ALL);
 
 $out = [];
 $f = new Fiber(function () use (&$out, &$wake): void {
