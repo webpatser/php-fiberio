@@ -5,7 +5,7 @@ All notable changes to this project go here. Format follows
 once the project hits 1.0; until then, breaking changes can land in any 0.x
 minor and are called out in the entry.
 
-## [0.1.0] - Unreleased
+## [0.1.0] - 2026-10-08
 
 ### Added
 
@@ -46,7 +46,7 @@ minor and are called out in the entry.
   `set_error_handler()` was bypassed), and overlapping connects could
   leave `EH_THROW` on for the rest of the request.
 
-### Notes
+### Known limitations
 
 - Persistent streams opened while enabled use the previous (stock)
   transport, so they never outlive the hook.
@@ -55,6 +55,7 @@ minor and are called out in the entry.
 - DNS resolution stays a blocking `getaddrinfo()`.
 - `enable()` throws on ZTS builds.
 
+[Unreleased]: https://github.com/webpatser/php-fiberio/compare/v0.1.0...HEAD
 [0.1.0]: https://github.com/webpatser/php-fiberio/releases/tag/v0.1.0
 
 [kac]: https://keepachangelog.com/en/1.1.0/

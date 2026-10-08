@@ -1,12 +1,15 @@
 # php-fiberio
 
 [![CI](https://github.com/webpatser/php-fiberio/actions/workflows/ci.yml/badge.svg)](https://github.com/webpatser/php-fiberio/actions/workflows/ci.yml)
+![PHP 8.5](https://img.shields.io/badge/PHP-8.5-777BB4?logo=php&logoColor=white)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-A PHP extension that makes the `tcp://` and `unix://` stream transports
-fiber-aware. When a socket read, write or connect would block inside a
-Fiber, fiberio hands the wait to a userland waiter (typically the Revolt
-event loop) and the fiber is suspended. Other fibers keep running. Outside
-a fiber nothing changes: the socket blocks in `poll()` exactly as before.
+A PHP extension that makes stock `pdo_mysql` and other `tcp://`, `unix://`
+and TLS stream I/O fiber-aware. When a socket read, write or connect would
+block inside a Fiber, fiberio hands the wait to a userland waiter (typically
+the Revolt event loop) and suspends the fiber instead of blocking the
+process. Other fibers keep running. Outside a fiber nothing changes: the
+socket blocks in `poll()` exactly as before.
 
 The target is unmodified C clients built on PHP streams, first of all
 `pdo_mysql` through mysqlnd. With fiberio enabled, two fibers each running
@@ -19,12 +22,41 @@ of two, and you keep real PDO behaviour: error codes, quoting, fetch modes.
 > non-blocking OpenSSL loop. The `ssl://` and `tls://` transports are not
 > touched and keep blocking.
 
-## Quickstart
+## Requirements
+
+- PHP 8.5, non-thread-safe (NTS). ZTS builds load the extension but
+  `enable()` throws.
+- Linux or macOS (needs `MSG_DONTWAIT`).
+- OpenSSL >= 1.1.1 at build time for TLS support (optional); `ext/openssl`
+  loaded at runtime for TLS.
+- `revolt/event-loop` if you use `FiberIo\RevoltWaiter`.
+
+## Installation
+
+With [PIE](https://github.com/php/pie):
 
 ```bash
-phpize && ./configure --enable-fiberio && make
-php -d extension=./modules/fiberio.so your-script.php
+pie install webpatser/php-fiberio
 ```
+
+From source:
+
+```bash
+phpize
+./configure --enable-fiberio
+make
+sudo make install
+```
+
+Then load it in `php.ini`:
+
+```ini
+extension=fiberio
+```
+
+Or try it without installing: `php -d extension=./modules/fiberio.so your-script.php`.
+
+## Usage
 
 ```php
 use Revolt\EventLoop;
@@ -38,6 +70,10 @@ EventLoop::run(); // about 1 s, not 2 s
 
 `FiberIo\RevoltWaiter` lives in `src/` and autoloads as `FiberIo\` through
 Composer; it needs `revolt/event-loop`.
+
+Loading the extension does nothing by itself: the hook is inert until
+`FiberIo\enable()` is called, so other applications on the same PHP are not
+affected.
 
 ## Userland API
 
@@ -210,28 +246,17 @@ values, `eof`, `timed_out`, notices, error texts) follows PHP's
   their `stream_type`.
 - **DNS** resolution is still a blocking `getaddrinfo()`.
 - **accept()** on a listening socket opened while enabled blocks like stock.
-- **ZTS**: `enable()` throws on thread-safe builds, because the transport
-  registry is process wide.
+- **v0.x and NTS only**: the API may change before 1.0. `enable()` throws on
+  thread-safe builds, because the transport registry is process wide.
+- **No event loop, no benefit**: fiberio only parks fibers. Without a waiter
+  backed by an event loop, calls block as in stock PHP.
 - **Sharing a connection object between fibers**: `fclose()` is guarded
   (see above), but C code that frees its stream directly is not. Destroying
   a PDO or mysqli object in one fiber while another fiber is parked in a
   query on it is not supported. Give every fiber its own connection.
 - **udp://** and **udg://** are not hooked.
 
-## Requirements
-
-- PHP 8.5 (NTS for the hook; ZTS builds load the extension but `enable()`
-  refuses)
-- Linux or macOS (needs `MSG_DONTWAIT`)
-
-## Build from source
-
-```bash
-phpize
-./configure --enable-fiberio
-make
-make test
-```
+## Build notes
 
 OpenSSL (>= 1.1.1) is found with `pkg-config`. On macOS, `configure` also
 looks at Homebrew's keg-only `openssl@3` (`brew --prefix openssl@3`). Use
@@ -243,8 +268,31 @@ the build continues without TLS and `configure` prints a warning; `php
 Linux needs the OpenSSL headers (`libssl-dev` on Debian and Ubuntu,
 `openssl-devel` on Fedora) and `pkg-config`.
 
-`make test` runs the phpt suite in `tests/`. CI also runs it under ASan +
-UBSan and under Valgrind.
+## Testing
+
+```bash
+phpize && ./configure --enable-fiberio && make
+make test
+```
+
+`make test` runs the phpt suite in `tests/`. The `tests/1*` cases talk to
+real servers (MySQL and MariaDB) and skip when none answers. Configure them
+with `FIBERIO_MYSQL_HOST`, `FIBERIO_MYSQL_PORT` (MySQL), `FIBERIO_MARIADB_PORT`,
+`FIBERIO_MYSQL_USER`, `FIBERIO_MYSQL_PASSWORD` and `FIBERIO_MYSQL_DB`. The unix
+socket test uses `FIBERIO_MYSQL_SOCKET` (plus `FIBERIO_MYSQL_SOCKET_USER` and
+`FIBERIO_MYSQL_SOCKET_PASSWORD`), and the TLS verify test uses
+`FIBERIO_MYSQL_SSL_CA`. Set `FIBERIO_SKIP_DB=1` to skip all database cases.
+
+`make test` runs PHP with `-n`, which drops the system's `pdo_mysql`. To run
+the database cases, call `run-tests.php` directly, as CI does:
+
+```bash
+php run-tests.php -P -q --show-diff -d extension="$PWD/modules/fiberio.so" tests/
+```
+
+CI (`.github/workflows/ci.yml`) runs the full suite on Linux x86_64 and
+arm64 against MySQL 8.0 and MariaDB 11, the non-DB suite on macOS, a ZTS
+build-and-load check, and the C-level suite under Valgrind and ASan + UBSan.
 
 ## License
 
