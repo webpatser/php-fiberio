@@ -224,7 +224,7 @@ ssize_t fiberio_send_nowait(php_socket_t fd, const void *buf, size_t len, int fl
 /* The waiter (userland) may only run when switching fibers is legal and
  * meaningful: inside a running, not force-closed fiber, outside of GC and
  * shutdown, and with no exception in flight. */
-static bool fiberio_can_call_waiter(void)
+bool fiberio_can_call_waiter(void)
 {
 	zend_fiber *fiber = EG(active_fiber);
 
@@ -606,14 +606,20 @@ static PHP_GINIT_FUNCTION(fiberio)
 PHP_MINIT_FUNCTION(fiberio)
 {
 	register_fiberio_symbols(module_number);
+#ifdef FIBERIO_TEST_DNS_DELAY_MS
+	/* Test builds only: the helper thread sleeps this long per lookup. */
+	REGISTER_NS_LONG_CONSTANT("FiberIo", "TEST_DNS_DELAY_MS", FIBERIO_TEST_DNS_DELAY_MS, CONST_PERSISTENT);
+#endif
 	fiberio_tls_minit();
 	fiberio_sleep_minit();
+	fiberio_dns_minit();
 
 	return SUCCESS;
 }
 
 PHP_MSHUTDOWN_FUNCTION(fiberio)
 {
+	fiberio_dns_mshutdown();
 	fiberio_tls_mshutdown();
 
 	return SUCCESS;
@@ -634,6 +640,15 @@ PHP_MINFO_FUNCTION(fiberio)
 	php_info_print_table_row(2, "transports", fiberio_tls_available()
 		? "tcp, unix, ssl, tls, tlsv1.0, tlsv1.1, tlsv1.2, tlsv1.3" : "tcp, unix");
 	php_info_print_table_row(2, "hook active", FIBERIO_G(enabled) ? "yes" : "no");
+	php_info_print_table_row(2, "DNS", "getaddrinfo in helper threads (gethostbyname, gethostbynamel, tcp:// connect)");
+#ifdef FIBERIO_TEST_DNS_DELAY_MS
+	{
+		char delay[32];
+
+		snprintf(delay, sizeof(delay), "%d", (int) (FIBERIO_TEST_DNS_DELAY_MS));
+		php_info_print_table_row(2, "DNS test delay (ms)", delay);
+	}
+#endif
 	if (fiberio_tls_version() != NULL) {
 		php_info_print_table_row(2, "TLS", fiberio_tls_available() ? "enabled" : "disabled (ext/openssl not loaded)");
 		php_info_print_table_row(2, "OpenSSL library", fiberio_tls_version());

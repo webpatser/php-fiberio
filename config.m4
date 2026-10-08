@@ -15,8 +15,15 @@ PHP_ARG_WITH([fiberio-openssl],
 
 if test "$PHP_FIBERIO" != "no"; then
   AC_DEFINE(HAVE_FIBERIO, 1, [ Have fiberio support ])
-  PHP_NEW_EXTENSION(fiberio, fiberio.c fiberio_socket.c fiberio_tls.c fiberio_sleep.c, $ext_shared,, -DZEND_ENABLE_STATIC_TSRMLS_CACHE=1)
+  PHP_NEW_EXTENSION(fiberio, fiberio.c fiberio_socket.c fiberio_tls.c fiberio_sleep.c fiberio_dns.c, $ext_shared,, -DZEND_ENABLE_STATIC_TSRMLS_CACHE=1)
   PHP_ADD_EXTENSION_DEP(fiberio, openssl, true)
+
+  dnl DNS lookups run getaddrinfo() in detached helper threads; the shared
+  dnl object pins itself with dladdr()/dlopen() at shutdown.
+  PHP_CHECK_LIBRARY([pthread], [pthread_create],
+    [PHP_ADD_LIBRARY([pthread],, [FIBERIO_SHARED_LIBADD])])
+  PHP_CHECK_LIBRARY([dl], [dladdr],
+    [PHP_ADD_LIBRARY([dl],, [FIBERIO_SHARED_LIBADD])])
 
   if test "$PHP_FIBERIO_OPENSSL" != "no"; then
     fiberio_pkg_config_path_save=$PKG_CONFIG_PATH

@@ -647,8 +647,13 @@ static php_socket_t fiberio_connect_socket_to_host(php_stream *stream, fiberio_s
 	bool fatal = false;
 	int n;
 
-	if (php_network_getaddresses(host, SOCK_STREAM, &psal, error_string) == 0) {
+	/* Inside a fiber the lookup runs in a helper thread, bounded by the
+	 * connect timeout (expiry gives the stock EAI_AGAIN failure). */
+	if (fiberio_getaddresses(host, SOCK_STREAM, &psal, error_string, timeout) == 0) {
 		/* could not resolve address(es) */
+		if (error_code && EG(exception)) {
+			*error_code = ECANCELED;
+		}
 		return -1;
 	}
 

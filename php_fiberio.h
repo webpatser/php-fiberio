@@ -49,6 +49,16 @@ typedef enum {
 	FIBERIO_TIMER_ABORTED,         /* the waiter threw (exception left pending) */
 } fiberio_timer_result;
 
+/* Outcome of fiberio_dns_resolve(). */
+typedef enum {
+	FIBERIO_DNS_UNAVAILABLE = 0, /* not taken over (or gave up): use the stock call */
+	FIBERIO_DNS_DONE,            /* getaddrinfo() returned, see rc/err/res */
+	FIBERIO_DNS_TIMEOUT,         /* the timeout expired first */
+	FIBERIO_DNS_ABORTED,         /* the waiter threw (exception left pending) */
+} fiberio_dns_status;
+
+struct addrinfo;
+
 /* TLS state of a fiberio tcp stream (fiberio_tls.c). */
 typedef struct fiberio_tls fiberio_tls;
 
@@ -132,6 +142,7 @@ void fiberio_invoke_waiter(zval *stream_arg, int events, struct timeval *timeout
 		fiberio_wait_result *result);
 fiberio_timer_result fiberio_wait_timer(struct timeval *timeout);
 fiberio_wait_result fiberio_wait_fd(php_socket_t fd, int events, struct timeval *timeout);
+bool fiberio_can_call_waiter(void);
 bool fiberio_stream_busy(fiberio_sock *sock, int op);
 ssize_t fiberio_send_nowait(php_socket_t fd, const void *buf, size_t len, int flags);
 void fiberio_waiter_res_release(fiberio_sock *sock);
@@ -148,6 +159,14 @@ bool fiberio_is_tcp_stream(php_stream *stream);
 
 /* fiberio_sleep.c */
 void fiberio_sleep_minit(void);
+
+/* fiberio_dns.c */
+void fiberio_dns_minit(void);
+void fiberio_dns_mshutdown(void);
+fiberio_dns_status fiberio_dns_resolve(const char *host, const struct addrinfo *hints,
+		struct timeval *timeout, int *rc, int *err, struct addrinfo **res);
+int fiberio_getaddresses(const char *host, int socktype, struct sockaddr ***sal,
+		zend_string **error_string, struct timeval *timeout);
 
 /* fiberio_tls.c */
 void fiberio_tls_minit(void);
