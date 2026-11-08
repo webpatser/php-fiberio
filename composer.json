@@ -16,14 +16,6 @@
     "require": {
         "php": "^8.5"
     },
-    "suggest": {
-        "revolt/event-loop": "Needed for FiberIo\\RevoltWaiter, the ready-made waiter"
-    },
-    "autoload": {
-        "psr-4": {
-            "FiberIo\\": "src/"
-        }
-    },
     "config": {
         "sort-packages": true
     }

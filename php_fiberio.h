@@ -15,7 +15,7 @@ extern zend_module_entry fiberio_module_entry;
 #include "php.h"
 #include "php_network.h"
 
-#define PHP_FIBERIO_VERSION "0.2.1"
+#define PHP_FIBERIO_VERSION "0.3.0"
 
 /* Event bits handed to the userland waiter (FiberIo\READABLE / WRITABLE). */
 #define FIBERIO_READABLE 1

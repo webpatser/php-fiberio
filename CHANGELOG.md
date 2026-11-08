@@ -5,6 +5,18 @@ All notable changes to this project go here. Format follows
 once the project hits 1.0; until then, breaking changes can land in any 0.x
 minor and are called out in the entry.
 
+## [0.3.0] - 2026-11-08
+
+### Removed
+
+- `FiberIo\RevoltWaiter` and the Composer `FiberIo\` PSR-4 autoload (plus
+  the `revolt/event-loop` suggestion). Breaking: php-fiberio is now the C
+  extension and its stub only. For Revolt, use
+  `Fledge\Fiber\Database\Native\RevoltWaiter` from
+  [webpatser/fledge-fiber](https://github.com/webpatser/fledge-fiber), or
+  write your own against the waiter contract in the README. The C extension
+  is unchanged.
+
 ## [0.2.1] - 2026-10-08
 
 ### Fixed
@@ -154,6 +166,8 @@ minor and are called out in the entry.
 - DNS resolution stays a blocking `getaddrinfo()`.
 - `enable()` throws on ZTS builds.
 
+[0.3.0]: https://github.com/webpatser/php-fiberio/compare/v0.2.1...v0.3.0
+[0.2.1]: https://github.com/webpatser/php-fiberio/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/webpatser/php-fiberio/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/webpatser/php-fiberio/releases/tag/v0.1.0
 

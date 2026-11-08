@@ -30,7 +30,6 @@ of two, and you keep real PDO behaviour: error codes, quoting, fetch modes.
 - Linux or macOS (needs `MSG_DONTWAIT`).
 - OpenSSL >= 1.1.1 at build time for TLS support (optional); `ext/openssl`
   loaded at runtime for TLS.
-- `revolt/event-loop` if you use `FiberIo\RevoltWaiter`.
 
 ## Installation
 
@@ -60,17 +59,41 @@ Or try it without installing: `php -d extension=./modules/fiberio.so your-script
 ## Usage
 
 ```php
+use Fledge\Fiber\Database\Native\RevoltWaiter; // or any waiter, see "Waiter contract"
 use Revolt\EventLoop;
 
-FiberIo\enable(new FiberIo\RevoltWaiter());
+FiberIo\enable(new RevoltWaiter());
 
 $a = EventLoop::queue(fn () => (new PDO($dsn, $user, $pass))->query('SELECT SLEEP(1)'));
 $b = EventLoop::queue(fn () => (new PDO($dsn, $user, $pass))->query('SELECT SLEEP(1)'));
 EventLoop::run(); // about 1 s, not 2 s
 ```
 
-`FiberIo\RevoltWaiter` lives in `src/` and autoloads as `FiberIo\` through
-Composer; it needs `revolt/event-loop`.
+### Waiter contract
+
+fiberio ships no PHP classes (only `fiberio.stub.php` for IDEs): you pass it
+a waiter, any callable of this shape.
+
+```php
+function __invoke(?resource $stream, int $events, ?float $timeout): bool
+```
+
+- Stream wait (`$stream` set, `$events` is `READABLE`, `WRITABLE` or both):
+  park the current fiber until the stream is ready, then return `true`;
+  return `false` when `$timeout` (seconds, `null` for no limit) expired.
+- Timer wait (`HOOK_SLEEP` only, called as `(null, 0, $timeout)`): return
+  `false` once the timeout elapsed, `true` when the fiber was woken early
+  (`sleep()`, `usleep()` and `time_nanosleep()` then return early like on
+  a signal). A `false` before the deadline is retried once, then the rest
+  is slept blocking.
+- The waiter must not suspend when it is called from the event loop's own
+  fiber (with `HOOK_SLEEP`, the loop's idle `usleep()` is hooked too); it
+  must block there instead (for a timer call, return `false` at once).
+
+The reference implementation for Revolt is
+`Fledge\Fiber\Database\Native\RevoltWaiter` in
+[webpatser/fledge-fiber](https://github.com/webpatser/fledge-fiber). The
+full details are under [The waiter](#the-waiter).
 
 `enable()` takes an optional `$hooks` bitmask, see [Hooks](#hooks).
 
@@ -132,16 +155,18 @@ function (?resource $stream, int $events, ?float $timeout): bool
   `$stream` as a non-nullable resource, or passes it to an event loop or
   `stream_get_meta_data()` unconditionally, throws a TypeError on a timer
   call and must be updated before it opts into `HOOK_SLEEP`.
-  `FiberIo\RevoltWaiter` handles it. Without `HOOK_SLEEP` the waiter never
+  Without `HOOK_SLEEP` the waiter never
   sees a null stream, so v0.1 waiters keep working.
 - **Never suspend the event loop's own fiber.** With `HOOK_SLEEP` on,
   fiberio also hooks the `usleep()` an event loop makes in its own fiber
   while it idles until the next timer, so the waiter can be called from that
   fiber. A waiter must not suspend there (the loop would park on itself:
   an assertion in Revolt, a hang otherwise); it must block instead. For a
-  timer call, returning `true` early is enough, fiberio then sleeps the rest
-  blocking; for a stream call, wait with `stream_select()`.
-  `FiberIo\RevoltWaiter` does this.
+  timer call, return `false` at once: a `false` before the deadline is
+  retried once, then fiberio sleeps the rest blocking. Returning `true`
+  there ends `sleep()`, `usleep()` and `time_nanosleep()` early (only
+  `time_sleep_until()` keeps sleeping), so the loop would spin on its idle
+  wait. For a stream call, wait with `stream_select()`.
 
 Any callable works: a Closure, an invokable object, `'Class::method'`, or
 `[$this, 'privateMethod']` from inside the class. `enable()` turns it into

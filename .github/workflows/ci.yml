@@ -61,7 +61,7 @@ jobs:
         uses: shivammathur/setup-php@v2
         with:
           php-version: ${{ matrix.php }}
-          tools: phpize
+          tools: phpize, composer
           extensions: pdo_mysql, pcntl
           coverage: none
 
@@ -102,6 +102,15 @@ jobs:
           docker logs sockdb 2>&1 | tail -20
           exit 1
 
+      # tests/219 needs revolt/event-loop; run-tests passes the environment
+      # through to the phpt, so GITHUB_ENV reaches it even under make test -n.
+      - name: install revolt/event-loop (tests/219)
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/revolt"
+          composer require --working-dir="$RUNNER_TEMP/revolt" revolt/event-loop:^1 --no-interaction
+          echo "FIBERIO_REVOLT_AUTOLOAD=$RUNNER_TEMP/revolt/vendor/autoload.php" >> "$GITHUB_ENV"
+
       # run-tests.php directly instead of make test: make test runs PHP with
       # -n and extension_dir=modules/, which drops the system's pdo_mysql and
       # pcntl. -P runs the tests with this PHP and its normal ini.
@@ -138,7 +147,7 @@ jobs:
         uses: shivammathur/setup-php@v2
         with:
           php-version: ${{ matrix.php }}
-          tools: phpize
+          tools: phpize, composer
           coverage: none
 
       - name: phpize + configure + make
@@ -148,6 +157,15 @@ jobs:
         run: |
           php -n -d extension=modules/fiberio.so --ri fiberio
           php -n -d extension=modules/fiberio.so --ri fiberio | grep -q '^TLS => enabled$'
+
+      # tests/219 needs revolt/event-loop; run-tests passes the environment
+      # through to the phpt, so GITHUB_ENV reaches it even under make test -n.
+      - name: install revolt/event-loop (tests/219)
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/revolt"
+          composer require --working-dir="$RUNNER_TEMP/revolt" revolt/event-loop:^1 --no-interaction
+          echo "FIBERIO_REVOLT_AUTOLOAD=$RUNNER_TEMP/revolt/vendor/autoload.php" >> "$GITHUB_ENV"
 
       - name: make test
         run: make test TESTS="--show-diff tests/"
