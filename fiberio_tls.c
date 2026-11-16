@@ -1759,11 +1759,12 @@ bool fiberio_tls_alive(php_stream *stream, fiberio_sock *sock, struct timeval *t
 
 	for (;;) {
 		bool retry;
-		int n, err;
+		int n, err, rv;
 
+		/* An expired deadline in a retryable state is an idle peer, not EOF */
 		if (has_timeout && !fiberio_remaining(&deadline, &remaining)) {
-			sock->s.timeout_event = true;
-			return false;
+			alive = true;
+			break;
 		}
 
 		ERR_clear_error();
@@ -1797,7 +1798,22 @@ bool fiberio_tls_alive(php_stream *stream, fiberio_sock *sock, struct timeval *t
 		if (!retry) {
 			break;
 		}
-		if (php_pollfd_for(sock->s.socket, PHP_POLLREADABLE|POLLPRI|POLLOUT, &remaining) <= 0) {
+		/* Wait only for the event OpenSSL asked for: the socket is nearly
+		 * always writable, so polling for POLLOUT on WANT_READ spins. A
+		 * WANT_READ after records were consumed (a TLS 1.3 session ticket,
+		 * for example) only probes for more records, without waiting: an
+		 * idle peer is alive. */
+		if (err == SSL_ERROR_WANT_WRITE) {
+			rv = php_pollfd_for(sock->s.socket, POLLOUT, &remaining);
+		} else {
+			struct timeval zero = {0, 0};
+			rv = php_pollfd_for(sock->s.socket, PHP_POLLREADABLE|POLLPRI, &zero);
+		}
+		if (rv == 0) {
+			alive = true;
+			break;
+		}
+		if (rv < 0) {
 			alive = false;
 			break;
 		}

@@ -5,6 +5,16 @@ All notable changes to this project go here. Format follows
 once the project hits 1.0; until then, breaking changes can land in any 0.x
 minor and are called out in the entry.
 
+## [Unreleased]
+
+### Fixed
+
+- The TLS liveness check (`fiberio_tls_alive()`) now waits only for the
+  event OpenSSL asked for (readable for `WANT_READ`, writable for
+  `WANT_WRITE`) and treats an expired deadline in a retryable state as
+  alive instead of EOF. A timed liveness check can no longer busy-spin or
+  report a healthy idle connection as closed.
+
 ## [0.3.0] - 2026-11-08
 
 ### Removed
