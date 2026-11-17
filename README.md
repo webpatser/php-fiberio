@@ -380,6 +380,12 @@ While enabled, fiberio's streams report `tcp_socket/fiberio` and
 values, `eof`, `timed_out`, notices, error texts) follows PHP's
 `xp_socket.c` and `network.c`.
 
+One deliberate divergence: the TLS liveness check polls for writability
+(for the remaining time) only when OpenSSL asked to write; when OpenSSL asked
+to read it does not wait, it probes readability with a zero timeout and treats
+nothing readable as alive. An expired deadline in a retryable state also counts
+as alive and does not set the `timed_out` flag.
+
 ## Limitations
 
 - **Persistent streams** (`pfsockopen()`, `PDO::ATTR_PERSISTENT`) are not

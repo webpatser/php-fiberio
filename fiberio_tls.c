@@ -1739,7 +1739,12 @@ void fiberio_tls_meta_data(fiberio_sock *sock, zval *meta)
 	add_assoc_zval(meta, "crypto", &tmp);
 }
 
-/* xp_ssl.c CHECK_LIVENESS with SSL active. Never calls the waiter. */
+/* xp_ssl.c CHECK_LIVENESS with SSL active. Never calls the waiter.
+ * Deliberate divergence: on SSL_ERROR_WANT_WRITE it polls POLLOUT for the
+ * remaining time; on SSL_ERROR_WANT_READ it does not wait, it probes
+ * readability with a zero timeout and treats nothing readable as alive. An
+ * expired deadline in a retryable state also counts as alive and does not set
+ * the timeout flag. */
 bool fiberio_tls_alive(php_stream *stream, fiberio_sock *sock, struct timeval *tv)
 {
 	SSL *ssl = sock->tls->ssl;
