@@ -212,8 +212,11 @@ each finish together. Stock parity:
 - Deadlines run on the monotonic clock, so a wall clock step does not
   change how long a sleep takes. `time_sleep_until()` still targets wall
   clock time.
-- A waiter that keeps returning early is retried once; the rest is then
-  slept blocking instead of spinning.
+- A wake (`true`) inside `time_sleep_until()` parks the fiber again until
+  the deadline. Repeated wakes that each gain less than 1 ms cost a
+  blocking pause of at most 1 ms each, so a waiter that always returns
+  `true` cannot spin. A waiter that returns `false` before the deadline is
+  retried once; the rest is then slept blocking instead of spinning.
 - A throwing waiter leaves its exception pending, as everywhere else.
 
 The handlers are installed once at module startup, because opcache's JIT may
