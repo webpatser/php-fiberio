@@ -64,17 +64,22 @@ static void fiberio_sleep_blocking(const struct timeval *deadline)
  * woken early, *remaining holds what is left. ABORTED: the waiter threw.
  * UNAVAILABLE is only returned when nothing was waited for yet (the caller
  * then takes the stock path); if the waiter vanishes mid-loop the rest is
- * slept blocking. A waiter that keeps returning before the deadline (false
- * early, or true while loop_on_wake) is retried once; the second time the
- * rest is slept blocking instead of spinning the CPU on it. */
+ * slept blocking. A waiter that reports the timer elapsed before the
+ * deadline is retried once; the second time the rest is slept blocking
+ * instead of spinning the CPU on it. A wake while loop_on_wake is not an
+ * error: it parks again. Only when two wakes in a row gained less than 1 ms
+ * each is every further wait preceded by a blocking pause of at most 1 ms,
+ * so a waiter that always returns true cannot spin either. */
 static fiberio_timer_result fiberio_sleep_until(const struct timeval *deadline, bool loop_on_wake,
 		struct timeval *remaining)
 {
 	bool first = true;
 	int early = 0;
+	int stalls = 0;
 
 	for (;;) {
 		fiberio_timer_result r;
+		struct timeval before, after, gained;
 
 		if (!fiberio_remaining(deadline, remaining)) {
 			return FIBERIO_TIMER_ELAPSED;
@@ -83,6 +88,18 @@ static fiberio_timer_result fiberio_sleep_until(const struct timeval *deadline, 
 			fiberio_sleep_blocking(deadline);
 			return FIBERIO_TIMER_ELAPSED;
 		}
+		if (stalls >= 2) {
+			struct timespec pause = {0, 1000000L};
+
+			if (remaining->tv_sec == 0 && remaining->tv_usec < 1000) {
+				pause.tv_nsec = (long) remaining->tv_usec * 1000L;
+			}
+			nanosleep(&pause, NULL);
+			if (!fiberio_remaining(deadline, remaining)) {
+				return FIBERIO_TIMER_ELAPSED;
+			}
+		}
+		before = *remaining;
 		r = fiberio_wait_timer(remaining);
 		if (r == FIBERIO_TIMER_UNAVAILABLE) {
 			if (first) {
@@ -95,14 +112,26 @@ static fiberio_timer_result fiberio_sleep_until(const struct timeval *deadline, 
 		if (r == FIBERIO_TIMER_ABORTED) {
 			return r;
 		}
-		if (r == FIBERIO_TIMER_WOKEN && !loop_on_wake) {
-			if (!fiberio_remaining(deadline, remaining)) {
-				return FIBERIO_TIMER_ELAPSED;
+		if (r == FIBERIO_TIMER_WOKEN) {
+			if (!loop_on_wake) {
+				if (!fiberio_remaining(deadline, remaining)) {
+					return FIBERIO_TIMER_ELAPSED;
+				}
+				return r;
 			}
-			return r;
+			/* A wake that does not end the call: park again, counting only
+			 * wakes that made no real progress towards the deadline. */
+			(void) fiberio_remaining(deadline, &after);
+			timersub(&before, &after, &gained);
+			if (gained.tv_sec == 0 && gained.tv_usec < 1000) {
+				stalls++;
+			} else {
+				stalls = 0;
+			}
+			continue;
 		}
-		/* ELAPSED (or a wake that does not end the call): loop re-checks the
-		 * deadline in case the waiter returned early. */
+		/* ELAPSED: loop re-checks the deadline in case the waiter returned
+		 * early. */
 		early++;
 	}
 }

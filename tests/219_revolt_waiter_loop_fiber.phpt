@@ -130,8 +130,9 @@ var_dump($waiter->loopTimerCalls > 0 && $waiter->loopTimerCalls <= 4);
 var_dump($waiter->fiberTimerCalls > 0);
 
 // 2. A timer wait answered with true by time_sleep_until() (which keeps
-// sleeping on a wake) is retried once, then the rest is slept blocking,
-// not suspended again.
+// sleeping on a wake) calls the waiter again on every wake. Wakes that gain
+// less than 1 ms cost a blocking pause of at most 1 ms each, so the call
+// still ends at the requested time without spinning on the waiter.
 $waiter->forceEarly = true;
 $waiter->fiberTimerCalls = 0;
 $result = null;
@@ -143,7 +144,7 @@ EventLoop::queue(function () use (&$result) {
 EventLoop::run();
 var_dump($result[0]);
 var_dump($result[1] >= 0.14 && $result[1] < 0.5);
-var_dump($waiter->fiberTimerCalls);
+var_dump($waiter->fiberTimerCalls >= 2 && $waiter->fiberTimerCalls <= 300);
 
 FiberIo\disable();
 ?>
@@ -154,4 +155,4 @@ bool(true)
 bool(true)
 bool(true)
 bool(true)
-int(2)
+bool(true)
