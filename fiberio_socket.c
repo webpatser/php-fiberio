@@ -25,6 +25,7 @@
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
 #include <fcntl.h>
+#include <stddef.h>
 #include <errno.h>
 #include <string.h>
 
@@ -820,7 +821,7 @@ static inline int fiberio_tcp_connect(php_stream *stream, fiberio_sock *sock, ph
 
 		ret = fiberio_connect_socket(stream, sock, sock->s.socket,
 				(const struct sockaddr *) &unix_addr,
-				(socklen_t) XtOffsetOf(struct sockaddr_un, sun_path) + xparam->inputs.namelen,
+				(socklen_t) offsetof(struct sockaddr_un, sun_path) + xparam->inputs.namelen,
 				asynchronous, xparam->inputs.timeout,
 				xparam->want_errortext ? &xparam->outputs.error_text : NULL,
 				&err);
@@ -903,7 +904,7 @@ static inline int fiberio_tcp_bind(php_stream *stream, fiberio_sock *sock, php_s
 		fiberio_parse_unix_address(xparam, &unix_addr);
 
 		return bind(sock->s.socket, (const struct sockaddr *) &unix_addr,
-			(socklen_t) XtOffsetOf(struct sockaddr_un, sun_path) + xparam->inputs.namelen);
+			(socklen_t) offsetof(struct sockaddr_un, sun_path) + xparam->inputs.namelen);
 	}
 
 	host = fiberio_parse_ip_address(xparam, &portno);

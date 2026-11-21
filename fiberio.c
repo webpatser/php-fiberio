@@ -328,6 +328,7 @@ void fiberio_invoke_waiter(zval *stream_arg, int events, struct timeval *timeout
 	fci.retval = &retval;
 	fci.params = args;
 	fci.param_count = 3;
+	fci.consumed_args = 0;
 	fci.named_params = NULL;
 
 	/* The error handling mode is process wide, not per fiber. A caller in

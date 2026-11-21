@@ -838,8 +838,8 @@ static long fiberio_tls_load_stream_cafile(X509_STORE *cert_store, const char *c
 static zend_result fiberio_tls_enable_peer_verification(SSL_CTX *ctx, php_stream *stream)
 {
 	zval *val = NULL;
-	char *cafile = NULL;
-	char *capath = NULL;
+	const char *cafile = NULL;
+	const char *capath = NULL;
 
 	GET_VER_OPT_STRING("cafile", cafile);
 	GET_VER_OPT_STRING("capath", capath);
@@ -886,7 +886,7 @@ static bool fiberio_tls_check_path(const char *file_path, size_t file_path_len,
 		return true;
 	}
 
-	if (CHECK_NULL_PATH(file_path, file_path_len)) {
+	if (zend_char_has_nul_byte(file_path, file_path_len)) {
 		error_msg = "must not contain any null bytes";
 	} else if (expand_filepath(file_path, real_path) == NULL) {
 		error_msg = "must be a valid file path";
