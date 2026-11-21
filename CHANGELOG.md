@@ -21,9 +21,13 @@ minor and are called out in the entry.
 - Socket and TLS errors on fiberio streams go through the PHP 8.6 stream
   errors API with the error codes stock uses, so the `error_mode`,
   `error_store` and `error_handler` stream context options apply to them
-  (a `StreamException` in exception mode instead of a plain warning). As in
-  stock 8.6, a failed socket send is now reported as a warning instead of a
-  notice.
+  (a `StreamException` in exception mode instead of a plain warning). Each
+  error is reported at once in an error operation of its own, so it always
+  surfaces in the fiber and call that raised it, never in another fiber
+  that is parked in a stream call; stock groups the errors of one call
+  instead (one `StreamException` for all of them). As in stock 8.6, a failed
+  socket send is now an `E_WARNING` instead of an `E_NOTICE`, raised before
+  `fwrite()` returns, and a `StreamException` in exception mode.
 
 ### Added
 
@@ -53,7 +57,9 @@ minor and are called out in the entry.
 - The PHP 8.6 TLS client options `session_data`, `session_new_cb`,
   `psk_client_cb` and `early_data` are no longer ignored: `ssl://` streams
   that set one go to the stock transport, and enabling crypto on a fiberio
-  `tcp://` stream with one fails with a warning that names the option.
+  `tcp://` stream with one fails with a warning that names the option. Such
+  a stock stream blocks the whole process in `poll()` for its connect,
+  handshake and every read and write (see the README limitations).
 - TLS peer verification follows the PHP 8.6 texts: a `peer_fingerprint`
   of the wrong length reports "peer_fingerprint length doesn't match a md5
   or sha1 hash", every fingerprint failure is reported once, and the CN

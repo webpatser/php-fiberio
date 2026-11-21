@@ -406,7 +406,28 @@ as alive and does not set the `timed_out` flag.
   `openssl_x509_read()`; with that function in `disable_functions` nothing
   is captured.
 - **TLS session resumption** across streams (`stream_socket_enable_crypto()`
-  with a session stream) only works between fiberio streams.
+  with a session stream, or the `session_stream` context option) only works
+  between fiberio streams.
+- **PHP 8.6 TLS client features** (the `session_data`, `session_new_cb`,
+  `psk_client_cb` and `early_data` ssl context options) are not implemented
+  by fiberio's TLS engine. An `ssl://` / `tls://` stream whose context sets
+  one of them is handed to the stock transport, which **blocks the whole
+  process** in `poll()` for the connect, the handshake and every read and
+  write (each up to `default_socket_timeout` or the stream timeout). If the
+  peer is served by a fiber in the same process, that stream hangs until the
+  timeout, because no other fiber runs while it blocks. Enabling crypto with
+  one of these options on a hooked `tcp://` stream fails with a warning that
+  names the option.
+- **Stream errors API (PHP 8.6)**: fiberio reports each of its own socket
+  and TLS errors at once, in an error operation of its own, so `error_mode`,
+  `error_store` and `error_handler` apply per error. Stock collects all
+  errors of one call: in exception mode stock throws one `StreamException`
+  listing them all, fiberio throws at the first terminating one; an
+  `error_handler` is called once per fiberio error. Warnings after which the
+  operation carries on (`security_level` out of range, an unusable session
+  stream, a private key that does not match, ALPN not compiled in) are
+  non-terminating in fiberio, so they never throw in exception mode: a
+  pending exception would make the rest of the call block in `poll()`.
 - **TLS streams** (including `ssl://` and `tls://`) report
   `tcp_socket/fiberio`, not `tcp_socket/ssl`, as their `stream_type`.
 - **DNS**: `dns_get_record()`, `checkdnsrr()` and `getmxrr()` still block
