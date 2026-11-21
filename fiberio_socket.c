@@ -4,7 +4,7 @@
   +----------------------------------------------------------------------+
   | Author: Christoph Kempen <christoph@downsized.nl>                    |
   +----------------------------------------------------------------------+
-  | The socket ops follow PHP 8.5 main/streams/xp_socket.c and the        |
+  | The socket ops follow PHP 8.6 main/streams/xp_socket.c and the        |
   | connect loop follows main/network.c, so every observable result       |
   | (return values, eof, timed_out, notices, error texts) matches stock   |
   | PHP. The one difference: a wait for readiness goes through            |
@@ -108,9 +108,8 @@ static ssize_t fiberio_sockop_write(php_stream *stream, const char *buf, size_t 
 
 		if (!(stream->flags & PHP_STREAM_FLAG_SUPPRESS_ERRORS)) {
 			char *estr = php_socket_strerror(err, NULL, 0);
-			php_error_docref(NULL, E_NOTICE,
-				"Send of %zu bytes failed with errno=%d %s",
-				count, err, estr);
+			php_stream_warn(stream, NetworkSendFailed,
+					"Send of %zu bytes failed with errno=%d %s", count, err, estr);
 			efree(estr);
 		}
 
@@ -267,12 +266,17 @@ static int fiberio_sockop_cast(php_stream *stream, int castas, void **ret)
 			}
 			return SUCCESS;
 		case PHP_STREAM_AS_FD_FOR_SELECT:
+		case PHP_STREAM_AS_FD_FOR_POLL:
 		case PHP_STREAM_AS_FD:
 		case PHP_STREAM_AS_SOCKETD:
 			if (ret) {
 				*(php_socket_t *) ret = sock->s.socket;
 			}
 			return SUCCESS;
+		/* Deliberately no PHP_STREAM_AS_FD_FOR_COPY: stock hands the socket to
+		 * php_io_copy(), which waits in poll() and would block the process.
+		 * Refusing it makes stream_copy_to_stream() fall back to the read and
+		 * write ops, which park the fiber; the bytes copied are the same. */
 		default:
 			return FAILURE;
 	}
@@ -404,7 +408,11 @@ static int fiberio_sockop_set_option(php_stream *stream, int option, int value, 
 		case PHP_STREAM_OPTION_CRYPTO_API:
 			/* Only tcp: stock unix:// streams have no crypto either. */
 			if (stream->ops == &fiberio_tcp_ops) {
-				if (fiberio_stream_busy(sock, FIBERIO_PARK_BOTH)) {
+				/* Reading the crypto status touches neither the socket nor the
+				 * SSL object, so another fiber may ask while one is parked. */
+				if (((php_stream_xport_crypto_param *) ptrparam)->op != STREAM_XPORT_CRYPTO_OP_GET_STATUS
+					&& fiberio_stream_busy(sock, FIBERIO_PARK_BOTH)
+				) {
 					((php_stream_xport_crypto_param *) ptrparam)->outputs.returncode = -1;
 					return PHP_STREAM_OPTION_RETURN_OK;
 				}
@@ -444,7 +452,7 @@ static int fiberio_sockop_set_option(php_stream *stream, int option, int value, 
 							xparam->inputs.addr, xparam->inputs.addrlen);
 					if (xparam->outputs.returncode == -1) {
 						char *err = php_socket_strerror(php_socket_errno(), NULL, 0);
-						php_error_docref(NULL, E_WARNING, "%s\n", err);
+						php_stream_warn(stream, NetworkSendFailed, "%s", err);
 						efree(err);
 					}
 					return PHP_STREAM_OPTION_RETURN_OK;
@@ -488,7 +496,8 @@ static int fiberio_sockop_set_option(php_stream *stream, int option, int value, 
 
 /* {{{ Address parsing (xp_socket.c) */
 
-static inline void fiberio_parse_unix_address(php_stream_xport_param *xparam, struct sockaddr_un *unix_addr)
+static inline void fiberio_parse_unix_address(php_stream *stream, php_stream_xport_param *xparam,
+		struct sockaddr_un *unix_addr)
 {
 	bool is_abstract_ns;
 	unsigned long max_length;
@@ -503,12 +512,23 @@ static inline void fiberio_parse_unix_address(php_stream_xport_param *xparam, st
 
 	if (xparam->inputs.namelen > max_length) {
 		xparam->inputs.namelen = max_length;
-		php_error_docref(NULL, E_NOTICE,
-			"socket path exceeded the maximum allowed length of %lu bytes "
-			"and was truncated", max_length);
+		php_stream_notice(stream, InvalidPath,
+				"socket path exceeded the maximum allowed length of %lu bytes and was truncated",
+				max_length);
 	}
 
 	memcpy(unix_addr->sun_path, xparam->inputs.name, xparam->inputs.namelen);
+}
+
+static inline bool fiberio_parse_port(const char *str, int *portno)
+{
+	/* Like atoi(), but reject ports that do not fit in 16 bits */
+	zend_long port = ZEND_STRTOL(str, NULL, 10);
+	if (port < 0 || port > 65535) {
+		return false;
+	}
+	*portno = (int) port;
+	return true;
 }
 
 static inline char *fiberio_parse_ip_address_ex(const char *str, size_t str_len, int *portno, int get_err, zend_string **err)
@@ -530,7 +550,12 @@ static inline char *fiberio_parse_ip_address_ex(const char *str, size_t str_len,
 			}
 			return NULL;
 		}
-		*portno = atoi(p + 2);
+		if (!fiberio_parse_port(p + 2, portno)) {
+			if (get_err) {
+				*err = strpprintf(0, "Failed to parse port of address \"%s\"", str);
+			}
+			return NULL;
+		}
 		return estrndup(str + 1, p - str - 1);
 	}
 #endif
@@ -540,7 +565,12 @@ static inline char *fiberio_parse_ip_address_ex(const char *str, size_t str_len,
 		colon = NULL;
 	}
 	if (colon) {
-		*portno = atoi(colon + 1);
+		if (!fiberio_parse_port(colon + 1, portno)) {
+			if (get_err) {
+				*err = strpprintf(0, "Failed to parse port of address \"%s\"", str);
+			}
+			return NULL;
+		}
 		return estrndup(str, colon - str);
 	}
 	if (get_err) {
@@ -556,7 +586,169 @@ static inline char *fiberio_parse_ip_address(php_stream_xport_param *xparam, int
 }
 /* }}} */
 
-/* {{{ Connect (network.c php_network_connect_socket / _to_host) */
+/* {{{ Socket context options (xp_socket.c, PHP 8.6) */
+
+/* php_sockop_parse_buffer_sizes(): so_rcvbuf / so_sndbuf. Returns -1 with
+ * the stock error text for a value outside 1 .. INT_MAX. */
+static int fiberio_parse_buffer_sizes(php_stream *stream, php_stream_xport_param *xparam,
+		php_sockvals *sockvals)
+{
+	zval *tmpzval;
+
+	if (!PHP_STREAM_CONTEXT(stream)) {
+		return 0;
+	}
+
+#ifdef SO_RCVBUF
+	if ((tmpzval = php_stream_context_get_option(PHP_STREAM_CONTEXT(stream), "socket", "so_rcvbuf")) != NULL) {
+		zend_long bufsize = zval_get_long(tmpzval);
+
+		if (bufsize < 1 || bufsize > INT_MAX) {
+			if (xparam->want_errortext) {
+				xparam->outputs.error_text = strpprintf(0, "so_rcvbuf context option must be between 1 and %d", INT_MAX);
+			}
+			return -1;
+		}
+
+		sockvals->mask |= PHP_SOCKVAL_SO_RCVBUF;
+		sockvals->rcvbuf = (int) bufsize;
+	}
+#endif
+
+#ifdef SO_SNDBUF
+	if ((tmpzval = php_stream_context_get_option(PHP_STREAM_CONTEXT(stream), "socket", "so_sndbuf")) != NULL) {
+		zend_long bufsize = zval_get_long(tmpzval);
+
+		if (bufsize < 1 || bufsize > INT_MAX) {
+			if (xparam->want_errortext) {
+				xparam->outputs.error_text = strpprintf(0, "so_sndbuf context option must be between 1 and %d", INT_MAX);
+			}
+			return -1;
+		}
+
+		sockvals->mask |= PHP_SOCKVAL_SO_SNDBUF;
+		sockvals->sndbuf = (int) bufsize;
+	}
+#endif
+
+	return 0;
+}
+
+/* The TCP-only options php_tcp_sockop_bind() and _connect() read after the
+ * address: so_linger, so_keepalive, tcp_keepidle, tcp_keepintvl and
+ * tcp_keepcnt. Only called for tcp streams. */
+static void fiberio_parse_tcp_sockvals(php_stream *stream, long *sockopts, php_sockvals *sockvals)
+{
+	zval *tmpzval;
+
+	if (!PHP_STREAM_CONTEXT(stream)) {
+		return;
+	}
+
+#ifdef SO_LINGER
+	if ((tmpzval = php_stream_context_get_option(PHP_STREAM_CONTEXT(stream), "socket", "so_linger")) != NULL) {
+		sockvals->mask |= PHP_SOCKVAL_SO_LINGER;
+		sockvals->linger = (int) zval_get_long(tmpzval);
+	}
+#endif
+
+#ifdef SO_KEEPALIVE
+	if ((tmpzval = php_stream_context_get_option(PHP_STREAM_CONTEXT(stream), "socket", "so_keepalive")) != NULL
+		&& zend_is_true(tmpzval)
+	) {
+		*sockopts |= STREAM_SOCKOP_SO_KEEPALIVE;
+	}
+#endif
+
+#if defined(TCP_KEEPIDLE) || defined(TCP_KEEPALIVE)
+	if ((tmpzval = php_stream_context_get_option(PHP_STREAM_CONTEXT(stream), "socket", "tcp_keepidle")) != NULL) {
+		sockvals->mask |= PHP_SOCKVAL_TCP_KEEPIDLE;
+		sockvals->keepalive.keepidle = (int) zval_get_long(tmpzval);
+	}
+#endif
+
+#ifdef TCP_KEEPINTVL
+	if ((tmpzval = php_stream_context_get_option(PHP_STREAM_CONTEXT(stream), "socket", "tcp_keepintvl")) != NULL) {
+		sockvals->mask |= PHP_SOCKVAL_TCP_KEEPINTVL;
+		sockvals->keepalive.keepintvl = (int) zval_get_long(tmpzval);
+	}
+#endif
+
+#ifdef TCP_KEEPCNT
+	if ((tmpzval = php_stream_context_get_option(PHP_STREAM_CONTEXT(stream), "socket", "tcp_keepcnt")) != NULL) {
+		sockvals->mask |= PHP_SOCKVAL_TCP_KEEPCNT;
+		sockvals->keepalive.keepcnt = (int) zval_get_long(tmpzval);
+	}
+#endif
+}
+
+/* network.c php_network_connect_socket_to_host_ex(): the options it sets on
+ * each candidate socket before connecting. */
+static void fiberio_apply_connect_sockopts(php_socket_t fd, long sockopts, const php_sockvals *sockvals)
+{
+#ifdef SO_KEEPALIVE
+	if (sockopts & STREAM_SOCKOP_SO_KEEPALIVE) {
+		int val = 1;
+		setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, (char *) &val, sizeof(val));
+	}
+#endif
+
+	if (sockvals == NULL) {
+		return;
+	}
+
+#ifdef SO_LINGER
+	if (sockvals->mask & PHP_SOCKVAL_SO_LINGER) {
+		/* l_linger is an unsigned short on Windows, so clamp rather than
+		 * truncate: a truncated value may still be in range and would then
+		 * be applied silently (e.g. 65536 becoming 0, an abortive close). */
+		unsigned short secs = sockvals->linger > USHRT_MAX
+			? USHRT_MAX : (unsigned short) sockvals->linger;
+		struct linger linger_val = {
+			.l_onoff = (sockvals->linger > 0),
+			.l_linger = sockvals->linger > 0 ? secs : 0
+		};
+#ifdef SO_LINGER_SEC
+		setsockopt(fd, SOL_SOCKET, SO_LINGER_SEC, (char *) &linger_val, sizeof(linger_val));
+#else
+		setsockopt(fd, SOL_SOCKET, SO_LINGER, (char *) &linger_val, sizeof(linger_val));
+#endif
+	}
+#endif
+#if defined(TCP_KEEPIDLE)
+	if (sockvals->mask & PHP_SOCKVAL_TCP_KEEPIDLE) {
+		setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, (char *) &sockvals->keepalive.keepidle, sizeof(sockvals->keepalive.keepidle));
+	}
+#elif defined(TCP_KEEPALIVE)
+	/* macOS uses TCP_KEEPALIVE instead of TCP_KEEPIDLE */
+	if (sockvals->mask & PHP_SOCKVAL_TCP_KEEPIDLE) {
+		setsockopt(fd, IPPROTO_TCP, TCP_KEEPALIVE, (char *) &sockvals->keepalive.keepidle, sizeof(sockvals->keepalive.keepidle));
+	}
+#endif
+#ifdef TCP_KEEPINTVL
+	if (sockvals->mask & PHP_SOCKVAL_TCP_KEEPINTVL) {
+		setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, (char *) &sockvals->keepalive.keepintvl, sizeof(sockvals->keepalive.keepintvl));
+	}
+#endif
+#ifdef TCP_KEEPCNT
+	if (sockvals->mask & PHP_SOCKVAL_TCP_KEEPCNT) {
+		setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, (char *) &sockvals->keepalive.keepcnt, sizeof(sockvals->keepalive.keepcnt));
+	}
+#endif
+#ifdef SO_RCVBUF
+	if (sockvals->mask & PHP_SOCKVAL_SO_RCVBUF) {
+		setsockopt(fd, SOL_SOCKET, SO_RCVBUF, (char *) &sockvals->rcvbuf, sizeof(sockvals->rcvbuf));
+	}
+#endif
+#ifdef SO_SNDBUF
+	if (sockvals->mask & PHP_SOCKVAL_SO_SNDBUF) {
+		setsockopt(fd, SOL_SOCKET, SO_SNDBUF, (char *) &sockvals->sndbuf, sizeof(sockvals->sndbuf));
+	}
+#endif
+}
+/* }}} */
+
+/* {{{ Connect (network.c php_network_connect_socket / _to_host_ex) */
 
 /* Non-blocking connect; a pending connect waits through fiberio_wait().
  * Returns 0 (connected, or pending when asynchronous) or -1. */
@@ -639,7 +831,8 @@ static int fiberio_connect_socket(php_stream *stream, fiberio_sock *sock, php_so
 
 static php_socket_t fiberio_connect_socket_to_host(php_stream *stream, fiberio_sock *sock, const char *host, unsigned short port,
 		bool asynchronous, struct timeval *timeout, zend_string **error_string,
-		int *error_code, const char *bindto, unsigned short bindport, long sockopts)
+		int *error_code, const char *bindto, unsigned short bindport, long sockopts,
+		const php_sockvals *sockvals)
 {
 	struct sockaddr **sal, **psal, *sa;
 	struct timeval working_timeout = {0, 0}, limit_time = {0, 0};
@@ -768,6 +961,8 @@ static php_socket_t fiberio_connect_socket_to_host(php_stream *stream, fiberio_s
 		}
 #endif
 
+		fiberio_apply_connect_sockopts(fd, sockopts, sockvals);
+
 		n = fiberio_connect_socket(stream, sock, fd, sa, socklen, asynchronous,
 				timeout ? &working_timeout : NULL, error_string, error_code);
 
@@ -803,6 +998,7 @@ static inline int fiberio_tcp_connect(php_stream *stream, fiberio_sock *sock, ph
 	int ret;
 	zval *tmpzval = NULL;
 	long sockopts = STREAM_SOCKOP_NONE;
+	php_sockvals sockvals = {0};
 	bool asynchronous = xparam->op == STREAM_XPORT_OP_CONNECT_ASYNC;
 
 	if (stream->ops == &fiberio_unix_ops) {
@@ -817,7 +1013,7 @@ static inline int fiberio_tcp_connect(php_stream *stream, fiberio_sock *sock, ph
 			return -1;
 		}
 
-		fiberio_parse_unix_address(xparam, &unix_addr);
+		fiberio_parse_unix_address(stream, xparam, &unix_addr);
 
 		ret = fiberio_connect_socket(stream, sock, sock->s.socket,
 				(const struct sockaddr *) &unix_addr,
@@ -834,6 +1030,11 @@ static inline int fiberio_tcp_connect(php_stream *stream, fiberio_sock *sock, ph
 	host = fiberio_parse_ip_address(xparam, &portno);
 
 	if (host == NULL) {
+		return -1;
+	}
+
+	if (fiberio_parse_buffer_sizes(stream, xparam, &sockvals) == -1) {
+		efree(host);
 		return -1;
 	}
 
@@ -855,10 +1056,12 @@ static inline int fiberio_tcp_connect(php_stream *stream, fiberio_sock *sock, ph
 		sockopts |= STREAM_SOCKOP_TCP_NODELAY;
 	}
 
+	fiberio_parse_tcp_sockvals(stream, &sockopts, &sockvals);
+
 	sock->s.socket = fiberio_connect_socket_to_host(stream, sock, host, portno,
 			asynchronous, xparam->inputs.timeout,
 			xparam->want_errortext ? &xparam->outputs.error_text : NULL,
-			&err, bindto, bindport, sockopts);
+			&err, bindto, bindport, sockopts, sockvals.mask ? &sockvals : NULL);
 
 	ret = sock->s.socket == -1 ? -1 : 0;
 	xparam->outputs.error_code = err;
@@ -883,8 +1086,9 @@ out:
 static inline int fiberio_tcp_bind(php_stream *stream, fiberio_sock *sock, php_stream_xport_param *xparam)
 {
 	char *host = NULL;
-	int portno, err;
+	int portno, err, result;
 	long sockopts = STREAM_SOCKOP_NONE;
+	php_sockvals sockvals = {0};
 	zval *tmpzval = NULL;
 
 	if (stream->ops == &fiberio_unix_ops) {
@@ -901,15 +1105,25 @@ static inline int fiberio_tcp_bind(php_stream *stream, fiberio_sock *sock, php_s
 			return -1;
 		}
 
-		fiberio_parse_unix_address(xparam, &unix_addr);
+		fiberio_parse_unix_address(stream, xparam, &unix_addr);
 
-		return bind(sock->s.socket, (const struct sockaddr *) &unix_addr,
+		result = bind(sock->s.socket, (const struct sockaddr *) &unix_addr,
 			(socklen_t) offsetof(struct sockaddr_un, sun_path) + xparam->inputs.namelen);
+		if (result == -1 && xparam->want_errortext) {
+			char errstr[256];
+			xparam->outputs.error_text = strpprintf(0, "%s", php_socket_strerror_s(errno, errstr, sizeof(errstr)));
+		}
+		return result;
 	}
 
 	host = fiberio_parse_ip_address(xparam, &portno);
 
 	if (host == NULL) {
+		return -1;
+	}
+
+	if (fiberio_parse_buffer_sizes(stream, xparam, &sockvals) == -1) {
+		efree(host);
 		return -1;
 	}
 
@@ -932,7 +1146,20 @@ static inline int fiberio_tcp_bind(php_stream *stream, fiberio_sock *sock, php_s
 	}
 #endif
 
-	sock->s.socket = php_network_bind_socket_to_local_addr(host, portno, SOCK_STREAM, sockopts,
+#ifdef SO_REUSEADDR
+	/* SO_REUSEADDR is enabled by default so this option is just to disable it if set to false. */
+	if (!PHP_STREAM_CONTEXT(stream)
+		|| (tmpzval = php_stream_context_get_option(PHP_STREAM_CONTEXT(stream), "socket", "so_reuseaddr")) == NULL
+		|| zend_is_true(tmpzval)
+	) {
+		sockopts |= STREAM_SOCKOP_SO_REUSEADDR;
+	}
+#endif
+
+	fiberio_parse_tcp_sockvals(stream, &sockopts, &sockvals);
+
+	sock->s.socket = php_network_bind_socket_to_local_addr_ex(host, portno, SOCK_STREAM, sockopts,
+			sockvals.mask ? &sockvals : NULL,
 			xparam->want_errortext ? &xparam->outputs.error_text : NULL,
 			&err);
 
@@ -944,26 +1171,33 @@ static inline int fiberio_tcp_bind(php_stream *stream, fiberio_sock *sock, php_s
 static inline int fiberio_tcp_accept(php_stream *stream, fiberio_sock *sock,
 		php_stream_xport_param *xparam STREAMS_DC)
 {
-	bool nodelay = 0;
+	php_sockvals sockvals = {0};
 	zval *tmpzval = NULL;
 	php_socket_t clisock;
 
 	xparam->outputs.client = NULL;
 
-	if ((NULL != PHP_STREAM_CONTEXT(stream)) &&
-		(tmpzval = php_stream_context_get_option(PHP_STREAM_CONTEXT(stream), "socket", "tcp_nodelay")) != NULL &&
-		zend_is_true(tmpzval)) {
-		nodelay = 1;
+	if (PHP_STREAM_CONTEXT(stream)) {
+		tmpzval = php_stream_context_get_option(PHP_STREAM_CONTEXT(stream), "socket", "tcp_nodelay");
+		if (tmpzval != NULL && zend_is_true(tmpzval)) {
+			sockvals.mask |= PHP_SOCKVAL_TCP_NODELAY;
+			sockvals.tcp_nodelay = 1;
+		}
+		tmpzval = php_stream_context_get_option(PHP_STREAM_CONTEXT(stream), "socket", "tcp_keepidle");
+		if (tmpzval != NULL) {
+			sockvals.mask |= PHP_SOCKVAL_TCP_KEEPIDLE;
+			sockvals.keepalive.keepidle = (int) zval_get_long(tmpzval);
+		}
 	}
 
-	clisock = php_network_accept_incoming(sock->s.socket,
+	clisock = php_network_accept_incoming_ex(sock->s.socket,
 		xparam->want_textaddr ? &xparam->outputs.textaddr : NULL,
 		xparam->want_addr ? &xparam->outputs.addr : NULL,
 		xparam->want_addr ? &xparam->outputs.addrlen : NULL,
 		xparam->inputs.timeout,
 		xparam->want_errortext ? &xparam->outputs.error_text : NULL,
 		&xparam->outputs.error_code,
-		nodelay);
+		&sockvals);
 
 	if (clisock != SOCK_ERR) {
 		fiberio_sock *clisockdata = (fiberio_sock *) emalloc(sizeof(*clisockdata));
@@ -1021,12 +1255,21 @@ static int fiberio_tcp_set_option(php_stream *stream, int option, int value, voi
 							&& xparam->outputs.returncode == 1
 							&& xparam->outputs.error_code == EINPROGRESS))
 				) {
-					if (php_stream_xport_crypto_setup(stream, sock->crypto_method, NULL) < 0
+					php_stream *session_stream = NULL;
+					zval *val;
+
+					if (PHP_STREAM_CONTEXT(stream)
+						&& (val = php_stream_context_get_option(PHP_STREAM_CONTEXT(stream), "ssl", "session_stream")) != NULL
+					) {
+						php_stream_from_zval_no_verify(session_stream, val);
+					}
+
+					if (php_stream_xport_crypto_setup(stream, sock->crypto_method, session_stream) < 0
 						|| php_stream_xport_crypto_enable(stream, 1) < 0
 					) {
 						/* A throwing waiter already reports the failure. */
 						if (!EG(exception)) {
-							php_error_docref(NULL, E_WARNING, "Failed to enable crypto");
+							php_stream_warn(stream, ProtocolError, "Failed to enable crypto");
 						}
 						xparam->outputs.returncode = -1;
 					}
@@ -1085,13 +1328,16 @@ static int fiberio_xport_index(const char *proto, size_t protolen)
 /*
  * ssl://, tls:// and tlsv1.x:// streams use fiberio_tcp_ops too, so their
  * stream_type is "tcp_socket/fiberio" where stock reports "tcp_socket/ssl".
- * Checked against php-src PHP-8.5: nothing compares a stream against the
+ * Checked against php-src PHP-8.6: nothing compares a stream against the
  * "tcp_socket/ssl" label. The only ops identity checks are
- *  - xp_ssl.c php_openssl_setup_crypto(): a "session_stream" must have
- *    php_openssl_socket_ops. fiberio_tls_setup() accepts fiberio tcp streams
- *    there instead; mixing a fiberio stream with a stock ssl stream as the
- *    session source gives "Supplied session stream must be an SSL enabled
- *    stream" (a persistent ssl:// stream is stock, see below).
+ *  - xp_ssl.c php_openssl_setup_crypto(): a session stream (the
+ *    stream_socket_enable_crypto() argument or the "session_stream" ssl
+ *    context option) must have php_openssl_socket_ops. fiberio_tls_setup()
+ *    accepts fiberio tcp streams there instead; mixing a fiberio stream with
+ *    a stock ssl stream as the session source gives "Supplied session stream
+ *    must be an SSL enabled stream" (a persistent ssl:// stream is stock, see
+ *    below, and so is one whose context asks for a PHP 8.6 TLS feature
+ *    fiberio_tls.c does not implement).
  *  - ext/sockets socket_import_stream(): PHP_STREAM_IS_SOCKET, Windows only,
  *    and stock ssl streams fail it as well.
  *  - mysqlnd_auth.c compares the label with "unix_socket" (not ssl related;
@@ -1127,7 +1373,8 @@ php_stream *fiberio_socket_factory(const char *proto, size_t protolen,
 		stock = stock
 			|| (flags & STREAM_XPORT_SERVER)
 			|| !(FIBERIO_G(hooks) & FIBERIO_HOOK_SSL)
-			|| !fiberio_tls_available();
+			|| !fiberio_tls_available()
+			|| fiberio_tls_unsupported_option(context) != NULL;
 
 		crypto_method = fiberio_xports[idx].crypto_method;
 		if (idx == FIBERIO_XPORT_SSL || idx == FIBERIO_XPORT_TLS) {

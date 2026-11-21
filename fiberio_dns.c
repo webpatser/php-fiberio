@@ -675,7 +675,7 @@ static void fiberio_gai_failed(const char *host, int n, zend_string **error_stri
 }
 #endif
 
-/* php_network_getaddresses() (main/network.c, PHP 8.5) with the lookup in a
+/* php_network_getaddresses() (main/network.c, PHP 8.6) with the lookup in a
  * helper thread: same addresses, same return value, same warnings and error
  * texts. timeout bounds the lookup (NULL, negative or zero: unbounded); when it
  * expires the result is the stock EAI_AGAIN failure. */

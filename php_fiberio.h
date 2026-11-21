@@ -180,6 +180,10 @@ void fiberio_tls_mshutdown(void);
 const char *fiberio_tls_version(void);
 bool fiberio_tls_available(void);
 bool fiberio_tls_method_supported(zend_long method);
+/* The first ssl context option set in context that fiberio_tls.c does not
+ * implement (the PHP 8.6 client session, PSK and early data options), or
+ * NULL. Such a stream goes to the stock transport. */
+const char *fiberio_tls_unsupported_option(php_stream_context *context);
 bool fiberio_tls_active(const fiberio_sock *sock);
 char *fiberio_tls_url_name(const char *resourcename, size_t resourcenamelen,
 		bool persistent, php_stream_context *context);

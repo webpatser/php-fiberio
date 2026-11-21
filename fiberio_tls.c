@@ -5,7 +5,7 @@
   | Author: Christoph Kempen <christoph@downsized.nl>                    |
   +----------------------------------------------------------------------+
   | TLS for fiberio tcp streams. The option handling, the verification   |
-  | policy and every warning text follow PHP 8.5 ext/openssl/xp_ssl.c,    |
+  | policy and every warning text follow PHP 8.6 ext/openssl/xp_ssl.c,    |
   | so a client sees the same defaults and the same errors as on stock    |
   | PHP. The difference is the I/O: the SSL object talks to the socket    |
   | through a BIO that never blocks (recv/send with MSG_DONTWAIT), and    |
@@ -142,6 +142,9 @@ struct fiberio_tls {
 	bool is_client;
 	bool active;
 	bool state_set;
+	/* STREAM_CRYPTO_STATUS_* of the last handshake step or I/O operation that
+	 * returned without waiting (xp_ssl.c sslsock->last_status) */
+	int last_status;
 };
 
 static BIO_METHOD *fiberio_bio_method = NULL;
@@ -317,16 +320,14 @@ static bool fiberio_tls_handle_error(php_stream *stream, SSL *ssl, int nr_bytes)
 			if (ERR_peek_error() == 0) {
 				if (nr_bytes == 0) {
 					if (!fiberio_tls_is_http_stream_talking_to_iis(stream) && ERR_get_error() != 0) {
-						php_error_docref(NULL, E_WARNING, "SSL: fatal protocol error");
+						php_stream_warn(stream, ProtocolError, "SSL: fatal protocol error");
 					}
 					SSL_set_shutdown(ssl, SSL_SENT_SHUTDOWN|SSL_RECEIVED_SHUTDOWN);
 					stream->eof = 1;
 					retry = false;
 				} else {
 					char *estr = php_socket_strerror(php_socket_errno(), NULL, 0);
-
-					php_error_docref(NULL, E_WARNING,
-							"SSL: %s", estr);
+					php_stream_warn(stream, ProtocolError, "SSL: %s", estr);
 
 					efree(estr);
 					retry = false;
@@ -341,7 +342,7 @@ static bool fiberio_tls_handle_error(php_stream *stream, SSL *ssl, int nr_bytes)
 
 			switch (ERR_GET_REASON(ecode)) {
 				case SSL_R_NO_SHARED_CIPHER:
-					php_error_docref(NULL, E_WARNING,
+					php_stream_warn(stream, ProtocolError,
 							"SSL_R_NO_SHARED_CIPHER: no suitable shared cipher could be used.  "
 							"This could be because the server is missing an SSL certificate "
 							"(local_cert context option)");
@@ -360,7 +361,7 @@ static bool fiberio_tls_handle_error(php_stream *stream, SSL *ssl, int nr_bytes)
 
 					smart_str_0(&ebuf);
 
-					php_error_docref(NULL, E_WARNING,
+					php_stream_warn(stream, ProtocolError,
 							"SSL operation failed with code %d. %s%s",
 							err,
 							ebuf.s ? "OpenSSL Error messages:\n" : "",
@@ -419,8 +420,8 @@ static int fiberio_tls_verify_callback(int preverify_ok, X509_STORE_CTX *ctx)
 	return ret;
 }
 
-/* openssl.c php_openssl_x509_fingerprint (hex form) */
-static zend_string *fiberio_tls_x509_fingerprint(X509 *peer, const char *method)
+/* openssl_backend_common.c php_openssl_x509_fingerprint (hex form) */
+static zend_string *fiberio_tls_x509_fingerprint(php_stream *stream, X509 *peer, const char *method)
 {
 	unsigned char md[EVP_MAX_MD_SIZE];
 	const EVP_MD *mdtype;
@@ -428,10 +429,10 @@ static zend_string *fiberio_tls_x509_fingerprint(X509 *peer, const char *method)
 	zend_string *ret;
 
 	if (!(mdtype = EVP_get_digestbyname(method))) {
-		php_error_docref(NULL, E_WARNING, "Unknown digest algorithm");
+		php_stream_warn(stream, Generic, "Unknown digest algorithm");
 		return NULL;
 	} else if (!X509_digest(peer, mdtype, md, &n)) {
-		php_error_docref(NULL, E_WARNING, "Could not generate signature");
+		php_stream_warn(stream, EncodingFailed, "Could not generate signature");
 		return NULL;
 	}
 
@@ -442,21 +443,21 @@ static zend_string *fiberio_tls_x509_fingerprint(X509 *peer, const char *method)
 	return ret;
 }
 
-static int fiberio_tls_x509_fingerprint_cmp(X509 *peer, const char *method, const char *expected)
+static bool fiberio_tls_x509_fingerprint_is_equal(php_stream *stream, X509 *peer, const char *method,
+		const zend_string *expected)
 {
-	zend_string *fingerprint;
-	int result = -1;
+	bool is_equal = false;
+	zend_string *fingerprint = fiberio_tls_x509_fingerprint(stream, peer, method);
 
-	fingerprint = fiberio_tls_x509_fingerprint(peer, method);
 	if (fingerprint) {
-		result = strcasecmp(expected, ZSTR_VAL(fingerprint));
-		zend_string_release_ex(fingerprint, 0);
+		is_equal = zend_string_equals_ci(fingerprint, expected);
+		zend_string_release_ex(fingerprint, false);
 	}
 
-	return result;
+	return is_equal;
 }
 
-static bool fiberio_tls_x509_fingerprint_match(X509 *peer, zval *val)
+static bool fiberio_tls_x509_fingerprint_match(php_stream *stream, X509 *peer, const zval *val)
 {
 	if (Z_TYPE_P(val) == IS_STRING) {
 		const char *method = NULL;
@@ -471,33 +472,42 @@ static bool fiberio_tls_x509_fingerprint_match(X509 *peer, zval *val)
 				break;
 		}
 
-		return method && fiberio_tls_x509_fingerprint_cmp(peer, method, Z_STRVAL_P(val)) == 0;
+		if (UNEXPECTED(method == NULL)) {
+			php_stream_warn(stream, AuthFailed, "peer_fingerprint length doesn't match a md5 or sha1 hash");
+			return false;
+		}
+		if (!fiberio_tls_x509_fingerprint_is_equal(stream, peer, method, Z_STR_P(val))) {
+			php_stream_warn(stream, AuthFailed, "peer_fingerprint match failure");
+			return false;
+		}
+		return true;
 	} else if (Z_TYPE_P(val) == IS_ARRAY) {
 		zval *current;
 		zend_string *key;
 
 		if (!zend_hash_num_elements(Z_ARRVAL_P(val))) {
-			php_error_docref(NULL, E_WARNING, "Invalid peer_fingerprint array; [algo => fingerprint] form required");
-			return 0;
+			php_stream_warn(stream, Generic, "Invalid peer_fingerprint array; [algo => fingerprint] form required");
+			return false;
 		}
 
 		ZEND_HASH_FOREACH_STR_KEY_VAL(Z_ARRVAL_P(val), key, current) {
 			if (key == NULL || Z_TYPE_P(current) != IS_STRING) {
-				php_error_docref(NULL, E_WARNING, "Invalid peer_fingerprint array; [algo => fingerprint] form required");
-				return 0;
+				php_stream_warn(stream, Generic, "Invalid peer_fingerprint array; [algo => fingerprint] form required");
+				return false;
 			}
-			if (fiberio_tls_x509_fingerprint_cmp(peer, ZSTR_VAL(key), Z_STRVAL_P(current)) != 0) {
-				return 0;
+			if (!fiberio_tls_x509_fingerprint_is_equal(stream, peer, ZSTR_VAL(key), Z_STR_P(current))) {
+				php_stream_warn(stream, AuthFailed, "peer_fingerprint match failure");
+				return false;
 			}
 		} ZEND_HASH_FOREACH_END();
 
-		return 1;
+		return true;
 	} else {
-		php_error_docref(NULL, E_WARNING,
+		php_stream_warn(stream, Generic,
 			"Invalid peer_fingerprint value; fingerprint string or array of the form [algo => fingerprint] required");
 	}
 
-	return 0;
+	return false;
 }
 
 static bool fiberio_tls_matches_wildcard_name(const char *subjectname, const char *certname)
@@ -628,27 +638,51 @@ static bool fiberio_tls_matches_san_list(X509 *peer, const char *subject_name, b
 	return 0;
 }
 
-static bool fiberio_tls_matches_common_name(X509 *peer, const char *subject_name)
+static bool fiberio_tls_matches_common_name(php_stream *stream, X509 *peer, const char *subject_name)
 {
-	char buf[1024];
-	X509_NAME *cert_name;
-	bool is_match = 0;
+	unsigned char *cert_name = NULL;
+#if OPENSSL_VERSION_NUMBER < 0x30000000L
+	X509_NAME *name;
+#else
+	const X509_NAME *name;
+#endif
+	const X509_NAME_ENTRY *name_entry;
+	const ASN1_STRING *name_asn1;
+	bool is_match = false;
+	int name_index;
 	int cert_name_len;
 
-	cert_name = X509_get_subject_name(peer);
-	cert_name_len = X509_NAME_get_text_by_NID(cert_name, NID_commonName, buf, sizeof(buf));
-
-	if (cert_name_len == -1) {
-		php_error_docref(NULL, E_WARNING, "Unable to locate peer certificate CN");
-	} else if ((size_t) cert_name_len != strlen(buf)) {
-		php_error_docref(NULL, E_WARNING, "Peer certificate CN=`%.*s' is malformed", cert_name_len, buf);
-	} else if (fiberio_tls_matches_wildcard_name(subject_name, buf)) {
-		is_match = 1;
-	} else {
-		php_error_docref(NULL, E_WARNING,
-			"Peer certificate CN=`%.*s' did not match expected CN=`%s'",
-			cert_name_len, buf, subject_name);
+	name = X509_get_subject_name(peer);
+	name_index = X509_NAME_get_index_by_NID(name, NID_commonName, -1);
+	if (name_index == -1) {
+		php_stream_warn(stream, NetworkRecvFailed, "Unable to locate peer certificate CN");
+		return false;
 	}
+
+	name_entry = X509_NAME_get_entry(name, name_index);
+	if (name_entry == NULL) {
+		php_stream_warn(stream, NetworkRecvFailed, "Unable to locate peer certificate CN");
+		return false;
+	}
+	name_asn1 = X509_NAME_ENTRY_get_data(name_entry);
+	cert_name_len = ASN1_STRING_length(name_asn1);
+	cert_name = (unsigned char *) OPENSSL_strndup((const char *) ASN1_STRING_get0_data(name_asn1), cert_name_len);
+	if (cert_name == NULL) {
+		php_stream_warn(stream, NetworkRecvFailed, "Unable to locate peer certificate CN");
+		return false;
+	}
+
+	if ((size_t) cert_name_len != strlen((const char *) cert_name)) {
+		php_stream_warn(stream, AuthFailed, "Peer certificate CN=`%.*s' is malformed", cert_name_len, (const char *) cert_name);
+	} else if (fiberio_tls_matches_wildcard_name(subject_name, (const char *) cert_name)) {
+		is_match = true;
+	} else {
+		php_stream_warn(stream, AuthFailed,
+			"Peer certificate CN=`%.*s' did not match expected CN=`%s'",
+			cert_name_len, (const char *) cert_name, subject_name);
+	}
+
+	OPENSSL_free(cert_name);
 
 	return is_match;
 }
@@ -676,7 +710,7 @@ static zend_result fiberio_tls_apply_peer_verification_policy(SSL *ssl, X509 *pe
 	peer_fingerprint = val;
 
 	if ((must_verify_peer || must_verify_peer_name || must_verify_fingerprint) && peer == NULL) {
-		php_error_docref(NULL, E_WARNING, "Could not get peer certificate");
+		php_stream_warn(stream, NetworkRecvFailed, "Could not get peer certificate");
 		return FAILURE;
 	}
 
@@ -695,8 +729,7 @@ static zend_result fiberio_tls_apply_peer_verification_policy(SSL *ssl, X509 *pe
 				/* not allowed, so fall through */
 				ZEND_FALLTHROUGH;
 			default:
-				php_error_docref(NULL, E_WARNING,
-						"Could not verify peer: code:%d %s",
+				php_stream_warn(stream, AuthFailed, "Could not verify peer: code:%d %s",
 						err,
 						X509_verify_cert_error_string(err)
 				);
@@ -707,14 +740,11 @@ static zend_result fiberio_tls_apply_peer_verification_policy(SSL *ssl, X509 *pe
 	/* If a peer_fingerprint match is required this trumps peer and peer_name verification */
 	if (must_verify_fingerprint) {
 		if (Z_TYPE_P(peer_fingerprint) == IS_STRING || Z_TYPE_P(peer_fingerprint) == IS_ARRAY) {
-			if (!fiberio_tls_x509_fingerprint_match(peer, peer_fingerprint)) {
-				php_error_docref(NULL, E_WARNING,
-					"peer_fingerprint match failure"
-				);
+			if (!fiberio_tls_x509_fingerprint_match(stream, peer, peer_fingerprint)) {
 				return FAILURE;
 			}
 		} else {
-			php_error_docref(NULL, E_WARNING,
+			php_stream_warn(stream, AuthFailed,
 				"Expected peer fingerprint must be a string or an array"
 			);
 			return FAILURE;
@@ -737,11 +767,11 @@ static zend_result fiberio_tls_apply_peer_verification_policy(SSL *ssl, X509 *pe
 				return SUCCESS;
 			} else if (has_service_id) {
 				/* CN must be ignored if the certificate presents a service identity. */
-				php_error_docref(NULL, E_WARNING,
+				php_stream_warn(stream, AuthFailed,
 					"Peer certificate subjectAltName did not match expected name `%s'",
 					peer_name);
 				return FAILURE;
-			} else if (fiberio_tls_matches_common_name(peer, peer_name)) {
+			} else if (fiberio_tls_matches_common_name(stream, peer, peer_name)) {
 				return SUCCESS;
 			} else {
 				return FAILURE;
@@ -786,8 +816,8 @@ static long fiberio_tls_load_stream_cafile(X509_STORE *cert_store, const char *c
 		php_error(E_WARNING, "failed loading cafile stream: `%s'", cafile);
 		return 0;
 	} else if (stream->wrapper && stream->wrapper->is_url) {
+		php_stream_warn(stream, PermissionDenied, "remote cafile streams are disabled for security purposes");
 		php_stream_close(stream);
-		php_error(E_WARNING, "remote cafile streams are disabled for security purposes");
 		return 0;
 	}
 
@@ -823,13 +853,13 @@ static long fiberio_tls_load_stream_cafile(X509_STORE *cert_store, const char *c
 		efree(line);
 	}
 
+	if (certs_added == 0) {
+		php_stream_warn(stream, DecodingFailed, "no valid certs found cafile stream: '%s'", cafile);
+	}
+
 	php_stream_close(stream);
 	if (buffer != NULL) {
 		BIO_free(buffer);
-	}
-
-	if (certs_added == 0) {
-		php_error(E_WARNING, "no valid certs found cafile stream: `%s'", cafile);
 	}
 
 	return certs_added;
@@ -864,7 +894,7 @@ static zend_result fiberio_tls_enable_peer_verification(SSL_CTX *ctx, php_stream
 	} else {
 		/* Client only: the system default CA paths, as xp_ssl.c */
 		if (!SSL_CTX_set_default_verify_paths(ctx)) {
-			php_error_docref(NULL, E_WARNING,
+			php_stream_warn(stream, ProtocolError,
 				"Unable to set default verify locations and no CA settings specified");
 			return FAILURE;
 		}
@@ -876,7 +906,7 @@ static zend_result fiberio_tls_enable_peer_verification(SSL_CTX *ctx, php_stream
 }
 
 /* openssl.c php_openssl_check_path_ex() for a stream context option */
-static bool fiberio_tls_check_path(const char *file_path, size_t file_path_len,
+static bool fiberio_tls_check_path(php_stream *stream, const char *file_path, size_t file_path_len,
 		char *real_path, const char *option_name)
 {
 	const char *error_msg = NULL;
@@ -893,7 +923,7 @@ static bool fiberio_tls_check_path(const char *file_path, size_t file_path_len,
 	}
 
 	if (error_msg != NULL) {
-		php_error_docref(NULL, E_WARNING, "Path for %s option %s", option_name, error_msg);
+		php_stream_warn(stream, InvalidPath, "Path for %s option %s", option_name, error_msg);
 	} else if (!php_check_open_basedir(real_path)) {
 		return true;
 	}
@@ -914,14 +944,14 @@ static zend_result fiberio_tls_set_local_cert(SSL_CTX *ctx, php_stream *stream)
 		const char *private_key = NULL;
 		size_t private_key_len;
 
-		if (!fiberio_tls_check_path(certfile, certfile_len, resolved_path_buff,
+		if (!fiberio_tls_check_path(stream, certfile, certfile_len, resolved_path_buff,
 				"local_cert in ssl stream context")) {
-			php_error_docref(NULL, E_WARNING, "Unable to get real path of certificate file `%s'", certfile);
+			php_stream_warn(stream, NotFound, "Unable to get real path of certificate file `%s'", certfile);
 			return FAILURE;
 		}
 		/* a certificate to use for authentication */
 		if (SSL_CTX_use_certificate_chain_file(ctx, resolved_path_buff) != 1) {
-			php_error_docref(NULL, E_WARNING,
+			php_stream_warn(stream, WriteFailed,
 				"Unable to set local cert chain file `%s'; Check that your cafile/capath "
 				"settings include details of your certificate and its issuer",
 				certfile);
@@ -929,17 +959,17 @@ static zend_result fiberio_tls_set_local_cert(SSL_CTX *ctx, php_stream *stream)
 		}
 
 		GET_VER_OPT_STRINGL("local_pk", private_key, private_key_len);
-		if (private_key && !fiberio_tls_check_path(private_key, private_key_len,
+		if (private_key && !fiberio_tls_check_path(stream, private_key, private_key_len,
 				resolved_path_buff, "local_pk in ssl stream context")) {
-			php_error_docref(NULL, E_WARNING, "Unable to get real path of private key file `%s'", private_key);
+			php_stream_warn(stream, NotFound, "Unable to get real path of private key file `%s'", private_key);
 			return FAILURE;
 		}
 		if (SSL_CTX_use_PrivateKey_file(ctx, resolved_path_buff, SSL_FILETYPE_PEM) != 1) {
-			php_error_docref(NULL, E_WARNING, "Unable to set private key file `%s'", resolved_path_buff);
+			php_stream_warn(stream, WriteFailed, "Unable to set private key file `%s'", resolved_path_buff);
 			return FAILURE;
 		}
 		if (!SSL_CTX_check_private_key(ctx)) {
-			php_error_docref(NULL, E_WARNING, "Private key does not match certificate!");
+			php_stream_warn(stream, PermissionDenied, "Private key does not match certificate!");
 		}
 	}
 
@@ -1065,6 +1095,55 @@ static void fiberio_tls_free_handles(fiberio_tls *tls)
 	}
 }
 
+static zend_result fiberio_tls_new_handle(php_stream *stream, fiberio_sock *sock, fiberio_tls *tls)
+{
+	BIO *bio;
+
+	tls->ssl = SSL_new(tls->ctx);
+
+	if (tls->ssl == NULL || !SSL_set_ex_data(tls->ssl, fiberio_ssl_stream_index, stream)) {
+		php_stream_warn(stream, CreateFailed, "SSL handle creation failure");
+		fiberio_tls_free_handles(tls);
+		return FAILURE;
+	}
+
+	bio = fiberio_bio_new(sock->s.socket);
+	if (bio == NULL) {
+		/* xp_ssl.c reports an SSL_set_fd() failure this way and carries on;
+		 * without a BIO there is nothing to carry on with. */
+		fiberio_tls_handle_error(stream, tls->ssl, 0);
+		fiberio_tls_free_handles(tls);
+		return FAILURE;
+	}
+	/* rbio == wbio: SSL_set_bio takes the one reference. */
+	SSL_set_bio(tls->ssl, bio, bio);
+
+	return SUCCESS;
+}
+
+/* The PHP 8.6 client options xp_ssl.c reads in php_openssl_setup_client_session(),
+ * _setup_client_psk() and _setup_client_early_data(). fiberio_tls.c does not
+ * implement them, so a stream whose context sets one is not taken over. */
+const char *fiberio_tls_unsupported_option(php_stream_context *context)
+{
+	static const char *const options[] = {"session_data", "session_new_cb", "psk_client_cb", "early_data"};
+	zval *val;
+
+	if (context == NULL) {
+		return NULL;
+	}
+
+	for (size_t i = 0; i < sizeof(options) / sizeof(options[0]); i++) {
+		val = php_stream_context_get_option(context, "ssl", options[i]);
+		/* A null session_data is a no-op in xp_ssl.c too. */
+		if (val != NULL && !(i == 0 && Z_TYPE_P(val) == IS_NULL)) {
+			return options[i];
+		}
+	}
+
+	return NULL;
+}
+
 static zend_result fiberio_tls_setup(php_stream *stream, fiberio_sock *sock,
 		php_stream_xport_crypto_param *cparam)
 {
@@ -1075,12 +1154,12 @@ static zend_result fiberio_tls_setup(php_stream *stream, fiberio_sock *sock,
 	zend_long max_version = 0;
 	char *cipherlist = NULL;
 	char *alpn_protocols = NULL;
+	const char *unsupported;
 	zval *val;
-	BIO *bio;
 
 	if (tls != NULL && tls->ssl != NULL) {
 		if (sock->s.is_blocked) {
-			php_error_docref(NULL, E_WARNING, "SSL/TLS already set-up for this stream");
+			php_stream_warn(stream, Generic, "SSL/TLS already set-up for this stream");
 			return FAILURE;
 		} else {
 			return SUCCESS;
@@ -1088,9 +1167,19 @@ static zend_result fiberio_tls_setup(php_stream *stream, fiberio_sock *sock,
 	}
 
 	if (!(cparam->inputs.method & FIO_CRYPTO_IS_CLIENT)) {
-		php_error_docref(NULL, E_WARNING,
+		php_stream_warn(stream, SslNotSupported,
 			"Server-side TLS is not supported on a fiberio stream; "
 			"open the listening socket before FiberIo\\enable() or use the ssl:// transport");
+		return FAILURE;
+	}
+
+	if ((unsupported = fiberio_tls_unsupported_option(PHP_STREAM_CONTEXT(stream))) != NULL) {
+		/* ssl:// and friends with such a context never get here (the factory
+		 * hands them to the stock transport); this is crypto enabled on a
+		 * plain tcp:// stream that fiberio already owns. */
+		php_stream_warn(stream, SslNotSupported,
+			"The %s ssl context option is not supported on a fiberio stream; "
+			"use the ssl:// transport or open the stream before FiberIo\\enable()", unsupported);
 		return FAILURE;
 	}
 
@@ -1104,10 +1193,39 @@ static zend_result fiberio_tls_setup(php_stream *stream, fiberio_sock *sock,
 	tls->is_client = true;
 	method_flags = cparam->inputs.method & ~FIO_CRYPTO_IS_CLIENT;
 
+	/* Re-use the SSL_CTX of a session stream (xp_ssl.c, PHP 8.6) */
+	if (cparam->inputs.session) {
+		php_stream *session = cparam->inputs.session;
+		fiberio_sock *other = fiberio_is_tcp_stream(session) ? (fiberio_sock *) session->abstract : NULL;
+
+		if (other == NULL) {
+			php_stream_warn(stream, SslNotSupported, "Supplied session stream must be an SSL enabled stream");
+		} else if (other->tls == NULL || other->tls->ctx == NULL) {
+			php_stream_warn(stream, SslNotSupported, "Supplied SSL session stream is not set up");
+		} else if (other->tls->ssl == NULL) {
+			php_stream_warn(stream, SslNotSupported, "Supplied SSL session stream is not initialized");
+		} else {
+			SSL_CTX_up_ref(other->tls->ctx);
+			tls->ctx = other->tls->ctx;
+
+			if (fiberio_tls_new_handle(stream, sock, tls) == FAILURE) {
+				return FAILURE;
+			}
+
+			if (SSL_copy_session_id(tls->ssl, other->tls->ssl)) {
+				SSL_CTX_set_session_cache_mode(tls->ctx, SSL_SESS_CACHE_CLIENT);
+			} else {
+				php_stream_warn(stream, CreateFailed, "SSL session copying failed creation failure");
+			}
+
+			return SUCCESS;
+		}
+	}
+
 	tls->ctx = SSL_CTX_new(TLS_client_method());
 
 	if (tls->ctx == NULL) {
-		php_error_docref(NULL, E_WARNING, "SSL context creation failure");
+		php_stream_warn(stream, CreateFailed, "SSL context creation failure");
 		return FAILURE;
 	}
 
@@ -1158,7 +1276,7 @@ static zend_result fiberio_tls_setup(php_stream *stream, fiberio_sock *sock,
 	if (GET_VER_OPT("security_level")) {
 		zend_long lval = zval_get_long(val);
 		if (lval < 0 || lval > 5) {
-			php_error_docref(NULL, E_WARNING, "Security level must be between 0 and 5");
+			php_stream_warn(stream, Generic, "Security level must be between 0 and 5");
 		}
 #ifdef FIO_HAVE_SEC_LEVEL
 		SSL_CTX_set_security_level(tls->ctx, (int) lval);
@@ -1172,19 +1290,19 @@ static zend_result fiberio_tls_setup(php_stream *stream, fiberio_sock *sock,
 		unsigned char *alpn = fiberio_tls_alpn_protos_parse(&alpn_len, alpn_protocols);
 
 		if (alpn == NULL) {
-			php_error_docref(NULL, E_WARNING, "Failed parsing comma-separated TLS ALPN protocol string");
+			php_stream_warn(stream, DecodingFailed, "Failed parsing comma-separated TLS ALPN protocol string");
 			fiberio_tls_free_handles(tls);
 			return FAILURE;
 		}
 		if (SSL_CTX_set_alpn_protos(tls->ctx, alpn, alpn_len)) {
-			php_error_docref(NULL, E_WARNING, "Failed setting TLS ALPN protocols, protocol names must not be empty");
+			php_stream_warn(stream, DecodingFailed, "Failed setting TLS ALPN protocols, protocol names must not be empty");
 			efree(alpn);
 			fiberio_tls_free_handles(tls);
 			return FAILURE;
 		}
 		efree(alpn);
 #else
-		php_error_docref(NULL, E_WARNING,
+		php_stream_warn(stream, ProtocolUnsupported,
 			"alpn_protocols support is not compiled into the OpenSSL library against which PHP is linked");
 #endif
 	}
@@ -1201,43 +1319,7 @@ static zend_result fiberio_tls_setup(php_stream *stream, fiberio_sock *sock,
 	SSL_CTX_set_max_proto_version(tls->ctx,
 		fiberio_tls_map_proto_version(fiberio_tls_get_max_proto_version_flag(method_flags)));
 
-	tls->ssl = SSL_new(tls->ctx);
-
-	if (tls->ssl == NULL || !SSL_set_ex_data(tls->ssl, fiberio_ssl_stream_index, stream)) {
-		php_error_docref(NULL, E_WARNING, "SSL handle creation failure");
-		fiberio_tls_free_handles(tls);
-		return FAILURE;
-	}
-
-	bio = fiberio_bio_new(sock->s.socket);
-	if (bio == NULL) {
-		/* xp_ssl.c reports an SSL_set_fd() failure this way and carries on;
-		 * without a BIO there is nothing to carry on with. */
-		fiberio_tls_handle_error(stream, tls->ssl, 0);
-		fiberio_tls_free_handles(tls);
-		return FAILURE;
-	}
-	/* rbio == wbio: SSL_set_bio takes the one reference. */
-	SSL_set_bio(tls->ssl, bio, bio);
-
-#ifdef SSL_MODE_RELEASE_BUFFERS
-	SSL_set_mode(tls->ssl, SSL_MODE_RELEASE_BUFFERS);
-#endif
-
-	if (cparam->inputs.session) {
-		php_stream *session = cparam->inputs.session;
-		fiberio_sock *other = fiberio_is_tcp_stream(session) ? (fiberio_sock *) session->abstract : NULL;
-
-		if (other == NULL) {
-			php_error_docref(NULL, E_WARNING, "Supplied session stream must be an SSL enabled stream");
-		} else if (other->tls == NULL || other->tls->ssl == NULL) {
-			php_error_docref(NULL, E_WARNING, "Supplied SSL session stream is not initialized");
-		} else {
-			SSL_copy_session_id(tls->ssl, other->tls->ssl);
-		}
-	}
-
-	return SUCCESS;
+	return fiberio_tls_new_handle(stream, sock, tls);
 }
 /* }}} */
 
@@ -1378,6 +1460,8 @@ static int fiberio_tls_enable(php_stream *stream, fiberio_sock *sock,
 		return -1;
 	}
 
+	tls->last_status = STREAM_CRYPTO_STATUS_NONE;
+
 	if (cparam->inputs.activate && !tls->active) {
 		struct timeval *timeout = &sock->connect_timeout;
 		struct timeval deadline = {0, 0}, remaining = {0, 0};
@@ -1393,6 +1477,8 @@ static int fiberio_tls_enable(php_stream *stream, fiberio_sock *sock,
 			SSL_set_connect_state(tls->ssl);
 			tls->state_set = true;
 		}
+
+		SSL_set_mode(tls->ssl, SSL_MODE_RELEASE_BUFFERS);
 
 		SSL_set_mode(tls->ssl, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
 
@@ -1412,13 +1498,20 @@ static int fiberio_tls_enable(php_stream *stream, fiberio_sock *sock,
 			/* A non-blocking stream returns 0 and lets the caller retry. */
 			retry = want && blocked;
 
+			if (want && !blocked) {
+				/* stream_socket_get_crypto_status() tells the caller what
+				 * to wait for before the next attempt. */
+				tls->last_status = SSL_get_error(tls->ssl, n) == SSL_ERROR_WANT_READ
+					? STREAM_CRYPTO_STATUS_WANT_READ : STREAM_CRYPTO_STATUS_WANT_WRITE;
+			}
+
 			if (retry) {
 				int err = SSL_get_error(tls->ssl, n);
 				int events = err == SSL_ERROR_WANT_READ ? FIBERIO_READABLE : FIBERIO_WRITABLE;
 				fiberio_wait_result r;
 
 				if (has_timeout && !fiberio_remaining(&deadline, &remaining)) {
-					php_error_docref(NULL, E_WARNING, "SSL: Handshake timed out");
+					php_stream_warn(stream, TimeOut, "SSL: Handshake timed out");
 					return -1;
 				}
 
@@ -1427,7 +1520,7 @@ static int fiberio_tls_enable(php_stream *stream, fiberio_sock *sock,
 						has_timeout ? &remaining : NULL);
 
 				if (r == FIBERIO_WAIT_TIMEOUT) {
-					php_error_docref(NULL, E_WARNING, "SSL: Handshake timed out");
+					php_stream_warn(stream, TimeOut, "SSL: Handshake timed out");
 					return -1;
 				}
 				if (r == FIBERIO_WAIT_ABORTED) {
@@ -1436,7 +1529,7 @@ static int fiberio_tls_enable(php_stream *stream, fiberio_sock *sock,
 				}
 				if (r == FIBERIO_WAIT_FAILED) {
 					char *estr = php_socket_strerror(php_socket_errno(), NULL, 0);
-					php_error_docref(NULL, E_WARNING, "SSL: %s", estr);
+					php_stream_warn(stream, ProtocolError, "SSL: %s", estr);
 					efree(estr);
 					return -1;
 				}
@@ -1521,6 +1614,7 @@ ssize_t fiberio_tls_io(bool read, php_stream *stream, fiberio_sock *sock, char *
 		}
 
 		ERR_clear_error();
+		sock->tls->last_status = STREAM_CRYPTO_STATUS_NONE;
 		if (read) {
 			nr_bytes = SSL_read(ssl, buf, (int) count);
 		} else {
@@ -1533,6 +1627,12 @@ ssize_t fiberio_tls_io(bool read, php_stream *stream, fiberio_sock *sock, char *
 
 		err = SSL_get_error(ssl, nr_bytes);
 		want = fiberio_tls_handle_error(stream, ssl, nr_bytes);
+		if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
+			/* xp_ssl.c records this on every attempt that did not complete;
+			 * a later attempt resets it. */
+			sock->tls->last_status = err == SSL_ERROR_WANT_READ
+				? STREAM_CRYPTO_STATUS_WANT_READ : STREAM_CRYPTO_STATUS_WANT_WRITE;
+		}
 
 		if (read) {
 			stream->eof = (!want && !SSL_pending(ssl));
@@ -1574,6 +1674,14 @@ ssize_t fiberio_tls_io(bool read, php_stream *stream, fiberio_sock *sock, char *
 	/* Tell PHP if we read / wrote bytes. */
 	if (nr_bytes > 0) {
 		php_stream_notify_progress_increment(PHP_STREAM_CONTEXT(stream), nr_bytes, 0);
+	}
+
+	/* This might be a supplemental read after consuming buffered data. If
+	 * the read returned nothing, ignore status WANT_READ. */
+	if (read && supplemental && nr_bytes <= 0
+		&& sock->tls->last_status == STREAM_CRYPTO_STATUS_WANT_READ
+	) {
+		sock->tls->last_status = STREAM_CRYPTO_STATUS_NONE;
 	}
 
 	return nr_bytes < 0 ? 0 : nr_bytes;
@@ -1682,6 +1790,11 @@ int fiberio_tls_crypto_option(php_stream *stream, fiberio_sock *sock, void *ptrp
 		case STREAM_XPORT_CRYPTO_OP_ENABLE:
 			cparam->outputs.returncode = fiberio_tls_enable(stream, sock, cparam);
 			return PHP_STREAM_OPTION_RETURN_OK;
+		case STREAM_XPORT_CRYPTO_OP_GET_STATUS:
+			/* A tcp stream without crypto reports NONE, as openssl's tcp
+			 * transport does. */
+			cparam->outputs.returncode = sock->tls != NULL ? sock->tls->last_status : STREAM_CRYPTO_STATUS_NONE;
+			return PHP_STREAM_OPTION_RETURN_OK;
 		default:
 			return PHP_STREAM_OPTION_RETURN_NOTIMPL;
 	}
@@ -1724,6 +1837,7 @@ void fiberio_tls_meta_data(fiberio_sock *sock, zval *meta)
 	add_assoc_string(&tmp, "cipher_name", (char *) SSL_CIPHER_get_name(cipher));
 	add_assoc_long(&tmp, "cipher_bits", SSL_CIPHER_get_bits(cipher, NULL));
 	add_assoc_string(&tmp, "cipher_version", SSL_CIPHER_get_version(cipher));
+	add_assoc_bool(&tmp, "session_reused", SSL_session_reused(ssl));
 
 #ifdef FIO_HAVE_TLS_ALPN
 	{
@@ -1860,6 +1974,14 @@ bool fiberio_tls_cast(php_stream *stream, fiberio_sock *sock, int castas, void *
 			*result = SUCCESS;
 			return true;
 
+		case PHP_STREAM_AS_FD_FOR_POLL:
+			/* Descriptor only, OpenSSL pending bytes stay put */
+			if (ret) {
+				*(php_socket_t *) ret = sock->s.socket;
+			}
+			*result = SUCCESS;
+			return true;
+
 		default:
 			return false;
 	}
@@ -1947,6 +2069,11 @@ bool fiberio_tls_available(void)
 bool fiberio_tls_method_supported(zend_long method)
 {
 	return false;
+}
+
+const char *fiberio_tls_unsupported_option(php_stream_context *context)
+{
+	return NULL;
 }
 
 bool fiberio_tls_active(const fiberio_sock *sock)
