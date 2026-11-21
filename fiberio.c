@@ -25,6 +25,8 @@
 #include "Zend/zend_fibers.h"
 #include "Zend/zend_closures.h"
 #include "Zend/zend_interfaces.h"
+#include "Zend/zend_observer.h"
+#include "ext/standard/file.h"
 #include "php_fiberio.h"
 #include "fiberio_arginfo.h"
 
@@ -284,38 +286,232 @@ static void fiberio_unpark(php_stream *stream, fiberio_sock *sock, int park)
  * the same stream: a second reader or a second writer would share the read
  * buffer or the partial write, and a TLS stream allows one operation at a
  * time. */
-/* PHP 8.6 keeps stream errors on one process-wide stack of operations
+/* {{{ Per-fiber stream error operations
+ *
+ * PHP 8.6 keeps stream errors on one process-wide stack of operations
  * (main/streams/stream_errors.c). Every userland stream function opens one
- * and only closes it when it returns, so it stays open while fiberio parks
- * the fiber, and other fibers push and pop theirs on top meanwhile. An error
- * added to "the current operation" can therefore land in another fiber's
- * call and be reported there. Here each error gets an operation of its own,
- * opened and closed with nothing in between that can park: begin pushes a
- * fresh operation on top, end pops exactly that one, reports it with this
- * stream's context and makes the outer operation current again without
- * touching its errors (php_stream_error_operation_begin() and _end()). */
-void fiberio_stream_error(php_stream *stream, int severity, bool terminating,
-		zend_enum_StreamErrorCode code, const char *fmt, ...)
+ * and closes it when it returns, so an operation stays open while fiberio
+ * parks the fiber in it, and the stack assumes strict nesting: an error goes
+ * to the operation on top, closing pops the top one. With fibers parked in
+ * stream calls that no longer holds. Errors land in another fiber's call,
+ * and with 1000 parked calls every later stream call hits the depth limit.
+ *
+ * So each fiber context gets a stack of its own: on every fiber switch the
+ * operations of the context being left are moved off the process-wide stack
+ * into a record keyed by its zend_fiber_context, and the stack of the
+ * context being entered is put back. The process-wide stack then only ever
+ * holds the running context's operations, which nest strictly again, and
+ * errors are queued and reported exactly as stock does, at the end of the
+ * call that raised them, in the fiber that made it.
+ *
+ * A fiber switch observer is used rather than fiberio's own park and resume
+ * points: the operations a fiber opened before it first parks sit on the
+ * stack above those of whoever started it, and only a switch hook knows
+ * where they begin; it also covers fibers that suspend without fiberio.
+ *
+ * This relies on PHP 8.6 public headers only: php_stream_error_state and
+ * php_stream_error_operation (main/streams/php_stream_errors.h), the
+ * stream_error_state member of the exported file_globals
+ * (ext/standard/file.h), php_stream_error_operation_begin() and _abort(),
+ * and the zend_observer fiber hooks. It does depend on how stream_errors.c
+ * uses those fields (pool then overflow array, current_operation being the
+ * top above operation_floor), hence the version check. */
+
+#if PHP_VERSION_ID < 80600 || PHP_VERSION_ID >= 80700
+# error "fiberio's per-fiber stream error stacks are written against PHP 8.6's stream_errors.c; re-check them for this version"
+#endif
+
+typedef struct {
+	php_stream_error_operation *ops;
+	uint32_t depth;
+	uint32_t floor;
+	uint32_t refused;
+} fiberio_err_stack;
+
+static php_stream_error_operation *fiberio_err_op_at(php_stream_error_state *st, uint32_t depth)
 {
-	va_list args;
-	zend_string *message;
+	if (depth < PHP_STREAM_ERROR_OPERATION_POOL_SIZE) {
+		return &st->operation_pool[depth];
+	}
+	return &st->overflow_operations[depth - PHP_STREAM_ERROR_OPERATION_POOL_SIZE];
+}
 
-	va_start(args, fmt);
-	message = vstrpprintf(0, fmt, args);
-	va_end(args);
+/* stream_errors.c php_stream_get_parent_operation() for the top of the stack */
+static void fiberio_err_set_current(php_stream_error_state *st)
+{
+	st->current_operation = st->operation_depth > st->operation_floor
+		? fiberio_err_op_at(st, st->operation_depth - 1) : NULL;
+}
 
-	if (php_stream_error_operation_begin() == NULL) {
-		/* Depth limit reached: the error would join the outer operation,
-		 * so report it directly instead. */
-		php_error_docref(NULL, severity, "%s", ZSTR_VAL(message));
-		zend_string_release(message);
+static void fiberio_err_stack_free(void *ptr)
+{
+	fiberio_err_stack *rec = ptr;
+
+	if (rec->ops) {
+		efree(rec->ops);
+	}
+	efree(rec);
+}
+
+static void fiberio_err_stack_discard(fiberio_err_stack *rec);
+
+/* Moves the running context's operations off the stack into its record. */
+static void fiberio_err_stack_save(zend_fiber_context *ctx)
+{
+	php_stream_error_state *st = &FG(stream_error_state);
+	fiberio_err_stack *rec;
+
+	if (st->operation_depth == 0 && st->operation_floor == 0 && st->refused_operations == 0) {
 		return;
 	}
 
-	php_stream_error(stream, NULL, severity, terminating, code, "%s", ZSTR_VAL(message));
-	php_stream_error_operation_end_for_stream(stream);
-	zend_string_release(message);
+	rec = emalloc(sizeof(*rec));
+	rec->depth = st->operation_depth;
+	rec->floor = st->operation_floor;
+	rec->refused = st->refused_operations;
+	rec->ops = rec->depth ? safe_emalloc(rec->depth, sizeof(php_stream_error_operation), 0) : NULL;
+
+	for (uint32_t i = 0; i < rec->depth; i++) {
+		php_stream_error_operation *op = fiberio_err_op_at(st, i);
+
+		rec->ops[i] = *op;
+		op->first_error = NULL;
+		op->last_error = NULL;
+		op->error_count = 0;
+	}
+
+	st->operation_depth = 0;
+	st->operation_floor = 0;
+	st->refused_operations = 0;
+	st->current_operation = NULL;
+
+	if (FIBERIO_G(err_stacks) == NULL) {
+		ALLOC_HASHTABLE(FIBERIO_G(err_stacks));
+		zend_hash_init(FIBERIO_G(err_stacks), 8, NULL, NULL, 0);
+	}
+	{
+		/* A context is saved once per switch away from it and restored on
+		 * the way back; should an older record still exist, free its
+		 * errors rather than leak them. */
+		fiberio_err_stack *old = zend_hash_index_find_ptr(FIBERIO_G(err_stacks), (zend_ulong) (uintptr_t) ctx);
+
+		if (old != NULL) {
+			zend_hash_index_del(FIBERIO_G(err_stacks), (zend_ulong) (uintptr_t) ctx);
+			fiberio_err_stack_discard(old);
+		}
+		zend_hash_index_add_new_ptr(FIBERIO_G(err_stacks), (zend_ulong) (uintptr_t) ctx, rec);
+	}
 }
+
+/* Pushes rec's operations onto the stack, which then holds them on top. */
+static void fiberio_err_stack_push(fiberio_err_stack *rec)
+{
+	php_stream_error_state *st = &FG(stream_error_state);
+
+	for (uint32_t i = 0; i < rec->depth; i++) {
+		/* Cannot be refused: rec->depth never exceeds the depth limit and
+		 * the stack is empty when a context is entered. */
+		php_stream_error_operation *op = php_stream_error_operation_begin();
+
+		if (op == NULL) {
+			/* begin() counted a refusal, so the matching end() of the
+			 * call that owns this operation consumes it; its queued errors
+			 * stay with the request's memory manager. */
+			continue;
+		}
+		*op = rec->ops[i];
+	}
+}
+
+static void fiberio_err_stack_restore(zend_fiber_context *ctx)
+{
+	php_stream_error_state *st = &FG(stream_error_state);
+	fiberio_err_stack *rec;
+
+	if (FIBERIO_G(err_stacks) == NULL
+		|| (rec = zend_hash_index_find_ptr(FIBERIO_G(err_stacks), (zend_ulong) (uintptr_t) ctx)) == NULL
+	) {
+		return;
+	}
+	zend_hash_index_del(FIBERIO_G(err_stacks), (zend_ulong) (uintptr_t) ctx);
+
+	fiberio_err_stack_push(rec);
+	st->operation_floor = rec->floor;
+	st->refused_operations += rec->refused;
+	fiberio_err_set_current(st);
+
+	fiberio_err_stack_free(rec);
+}
+
+/* Frees a record's queued errors through stock code: push each operation on
+ * top of the running stack and abort it. */
+static void fiberio_err_stack_discard(fiberio_err_stack *rec)
+{
+	php_stream_error_state *st = &FG(stream_error_state);
+	uint32_t refused = st->refused_operations;
+	uint32_t floor = st->operation_floor;
+
+	st->refused_operations = 0;
+	st->operation_floor = 0;
+	for (uint32_t i = rec->depth; i > 0; i--) {
+		php_stream_error_operation *op = php_stream_error_operation_begin();
+
+		if (op == NULL) {
+			/* depth limit: leave these to the request's memory manager */
+			st->refused_operations = 0;
+			break;
+		}
+		*op = rec->ops[i - 1];
+		php_stream_error_operation_abort();
+	}
+	st->refused_operations = refused;
+	st->operation_floor = floor;
+	fiberio_err_set_current(st);
+
+	fiberio_err_stack_free(rec);
+}
+
+static void fiberio_fiber_switch(zend_fiber_context *from, zend_fiber_context *to)
+{
+	if (!FIBERIO_G(enabled)
+		&& (FIBERIO_G(err_stacks) == NULL || zend_hash_num_elements(FIBERIO_G(err_stacks)) == 0)
+	) {
+		/* Hook off and nothing saved: leave PHP's stack alone. */
+		return;
+	}
+
+	fiberio_err_stack_save(from);
+	fiberio_err_stack_restore(to);
+}
+
+static void fiberio_fiber_destroy(zend_fiber_context *ctx)
+{
+	fiberio_err_stack *rec;
+
+	if (FIBERIO_G(err_stacks) == NULL
+		|| (rec = zend_hash_index_find_ptr(FIBERIO_G(err_stacks), (zend_ulong) (uintptr_t) ctx)) == NULL
+	) {
+		return;
+	}
+	zend_hash_index_del(FIBERIO_G(err_stacks), (zend_ulong) (uintptr_t) ctx);
+	fiberio_err_stack_discard(rec);
+}
+
+static void fiberio_err_stacks_shutdown(void)
+{
+	fiberio_err_stack *rec;
+
+	if (FIBERIO_G(err_stacks) == NULL) {
+		return;
+	}
+	ZEND_HASH_FOREACH_PTR(FIBERIO_G(err_stacks), rec) {
+		fiberio_err_stack_discard(rec);
+	} ZEND_HASH_FOREACH_END();
+	zend_hash_destroy(FIBERIO_G(err_stacks));
+	FREE_HASHTABLE(FIBERIO_G(err_stacks));
+	FIBERIO_G(err_stacks) = NULL;
+}
+/* }}} */
 
 bool fiberio_stream_busy(fiberio_sock *sock, int op)
 {
@@ -674,6 +870,7 @@ static PHP_GINIT_FUNCTION(fiberio)
 	memset(fiberio_globals->saved, 0, sizeof(fiberio_globals->saved));
 	fiberio_globals->enabled = false;
 	fiberio_globals->hooks = 0;
+	fiberio_globals->err_stacks = NULL;
 }
 
 PHP_MINIT_FUNCTION(fiberio)
@@ -686,6 +883,8 @@ PHP_MINIT_FUNCTION(fiberio)
 	fiberio_tls_minit();
 	fiberio_sleep_minit();
 	fiberio_dns_minit();
+	zend_observer_fiber_switch_register(fiberio_fiber_switch);
+	zend_observer_fiber_destroy_register(fiberio_fiber_destroy);
 
 	return SUCCESS;
 }
@@ -702,6 +901,7 @@ PHP_MSHUTDOWN_FUNCTION(fiberio)
 PHP_RSHUTDOWN_FUNCTION(fiberio)
 {
 	fiberio_restore();
+	fiberio_err_stacks_shutdown();
 
 	return SUCCESS;
 }

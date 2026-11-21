@@ -133,6 +133,9 @@ ZEND_BEGIN_MODULE_GLOBALS(fiberio)
 	bool enabled;
 	/* FIBERIO_HOOK_* bits passed to enable(), 0 while disabled. */
 	zend_long hooks;
+	/* Stream error operations of fiber contexts that are not running, keyed
+	 * by zend_fiber_context pointer (fiberio.c), NULL until first needed. */
+	HashTable *err_stacks;
 ZEND_END_MODULE_GLOBALS(fiberio)
 
 ZEND_EXTERN_MODULE_GLOBALS(fiberio)
@@ -148,23 +151,6 @@ fiberio_wait_result fiberio_wait_fd(php_socket_t fd, int events, struct timeval 
 bool fiberio_can_call_waiter(void);
 bool fiberio_stream_busy(fiberio_sock *sock, int op);
 
-/* Reports one stream error through the PHP 8.6 stream errors API inside an
- * operation of its own, so the stream context's error_mode, error_store and
- * error_handler apply and nothing stays queued while a fiber is parked. Use
- * these instead of php_stream_warn() / php_stream_notice(). */
-void fiberio_stream_error(php_stream *stream, int severity, bool terminating,
-		zend_enum_StreamErrorCode code, const char *fmt, ...) ZEND_ATTRIBUTE_FORMAT(printf, 5, 6);
-#define fiberio_stream_warn(stream, code, ...) \
-	fiberio_stream_error(stream, E_WARNING, true, PHP_STREAM_EC(code), __VA_ARGS__)
-/* For a warning after which the operation carries on (and may park): stock
- * marks these terminating too, but only reports at the end of the call. Here
- * a terminating error in exception mode would throw at once and leave the
- * rest of the operation running with an exception pending, which makes
- * every later wait block in poll() instead of parking. */
-#define fiberio_stream_warn_nt(stream, code, ...) \
-	fiberio_stream_error(stream, E_WARNING, false, PHP_STREAM_EC(code), __VA_ARGS__)
-#define fiberio_stream_notice(stream, code, ...) \
-	fiberio_stream_error(stream, E_NOTICE, false, PHP_STREAM_EC(code), __VA_ARGS__)
 ssize_t fiberio_send_nowait(php_socket_t fd, const void *buf, size_t len, int flags);
 void fiberio_waiter_res_release(fiberio_sock *sock);
 php_socket_t fiberio_dup_cloexec(php_socket_t fd);
