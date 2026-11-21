@@ -21,13 +21,17 @@ minor and are called out in the entry.
 - Socket and TLS errors on fiberio streams go through the PHP 8.6 stream
   errors API with the error codes stock uses, so the `error_mode`,
   `error_store` and `error_handler` stream context options apply to them
-  (a `StreamException` in exception mode instead of a plain warning). Each
-  error is reported at once in an error operation of its own, so it always
-  surfaces in the fiber and call that raised it, never in another fiber
-  that is parked in a stream call; stock groups the errors of one call
-  instead (one `StreamException` for all of them). As in stock 8.6, a failed
-  socket send is now an `E_WARNING` instead of an `E_NOTICE`, raised before
-  `fwrite()` returns, and a `StreamException` in exception mode.
+  (a `StreamException` in exception mode instead of a plain warning), queued
+  and reported at the end of the call as stock does. As in stock 8.6, a
+  failed socket send is now an `E_WARNING` instead of an `E_NOTICE`, reported
+  when `fwrite()` finishes, and a `StreamException` in exception mode.
+- Every fiber gets its own stack of PHP 8.6 stream error operations while
+  the hook is enabled (a fiber switch observer sets the left fiber's
+  operations aside and restores the entered fiber's). Without it, a stream
+  call parked by fiberio keeps its operation open on PHP's process-wide
+  stack: errors landed in whichever fiber's call was on top, and with 1000
+  parked calls every further stream call warned "Stream error operation
+  depth exceeded".
 
 ### Added
 

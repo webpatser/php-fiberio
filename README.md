@@ -418,18 +418,16 @@ as alive and does not set the `timed_out` flag.
   timeout, because no other fiber runs while it blocks. Enabling crypto with
   one of these options on a hooked `tcp://` stream fails with a warning that
   names the option.
-- **Stream errors API (PHP 8.6)**: fiberio reports each of its own socket
-  and TLS errors at once, in an error operation of its own, so `error_mode`,
-  `error_store` and `error_handler` apply per error. Stock collects all
-  errors of one call: in exception mode stock throws one `StreamException`
-  listing them all, fiberio throws at the first terminating one; an
-  `error_handler` is called once per fiberio error. Warnings after which the
-  operation carries on (`security_level` out of range, an unusable session
-  stream, a private key that does not match, ALPN not compiled in) are
-  non-terminating in fiberio, so they never throw in exception mode: a
-  pending exception would make the rest of the call block in `poll()`.
-- **TLS streams** (including `ssl://` and `tls://`) report
-  `tcp_socket/fiberio`, not `tcp_socket/ssl`, as their `stream_type`.
+- **Stream errors API (PHP 8.6)**: PHP keeps the error operations of stream
+  calls on one process-wide stack. While the hook is enabled, fiberio gives
+  every fiber its own: on each fiber switch the operations of the fiber being
+  left are set aside and those of the fiber being entered are put back. A
+  stream error is therefore queued and reported as on stock, at the end of
+  the call that raised it, in that fiber, with that call's `error_mode`,
+  `error_store` and `error_handler`; any number of parked stream calls is
+  fine (stock PHP's limit of 1000 nested operations applies per fiber). This
+  relies on PHP 8.6's `php_stream_error_state` and is checked at build time
+  against PHP 8.6.
 - **DNS**: `dns_get_record()`, `checkdnsrr()` and `getmxrr()` still block
   (they query the resolver directly, not through `getaddrinfo()`).
 - **curl** (`ext/curl`) is not hooked: it does its own I/O and name
