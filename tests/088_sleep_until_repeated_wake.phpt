@@ -54,6 +54,12 @@ var_dump($f->isTerminated());
 // gaps before calls 3, 6, ... are paused (nanosleep never returns early);
 // before calls 4, 7, ... there is no pause, so most of them stay well under
 // 1 ms even on a loaded machine. Without the reset every gap would be paused.
+// The pause is owed only after two wakes that each gained less than 1 ms. On
+// a very slow run (valgrind) the instant calls 1 and 2 can themselves take
+// 1 ms or more, which counts as progress, and the loop is then already paced
+// at 1 ms per wake without the pause. So a gap before call 3k must be paused
+// unless the two wakes before it took 1 ms or more together; on a normal run
+// they take microseconds and every one of these gaps must be paused.
 $calls = 0;
 $enter = $leave = [];
 FiberIo\enable(function ($stream, int $events, ?float $timeout) use (&$calls, &$enter, &$leave): bool {
@@ -71,18 +77,18 @@ $f = new Fiber(function (): void {
     var_dump(time_sleep_until(microtime(true) + 0.2));
 });
 $f->start();
-$paused = $unpaused = 0;
+$paced = $unpaused = 0;
 for ($k = 1; $k <= 5; $k++) {
     $p = 3 * $k;
     $u = 3 * $k + 1;
-    if ($enter[$p] - $leave[$p - 1] >= 1_000_000) {
-        $paused++;
+    if ($enter[$p] - $leave[$p - 1] >= 1_000_000 || $enter[$p] - $enter[$p - 2] >= 1_000_000) {
+        $paced++;
     }
     if ($enter[$u] - $leave[$u - 1] < 900_000) {
         $unpaused++;
     }
 }
-var_dump($f->isTerminated(), $paused === 5, $unpaused >= 3 ? 'reset' : "not reset $unpaused");
+var_dump($f->isTerminated(), $paced === 5, $unpaused >= 3 ? 'reset' : "not reset $unpaused");
 FiberIo\disable();
 ?>
 --EXPECT--
