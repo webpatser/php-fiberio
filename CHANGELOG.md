@@ -36,6 +36,7 @@ minor and are called out in the entry.
   verifies that the running PHP hands out operations as fiberio expects; if
   not, the swap stays off for the process (stock behaviour), `enable()` warns
   once and `phpinfo()` shows "per-fiber stream error stacks => off".
+- README states the latest-PHP-only support policy
 
 ### Added
 
