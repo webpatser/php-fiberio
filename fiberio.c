@@ -471,12 +471,78 @@ static void fiberio_err_stack_discard(fiberio_err_stack *rec)
 	fiberio_err_stack_free(rec);
 }
 
+/* The swap depends on how stream_errors.c hands out operations (pool slots
+ * in order, then the overflow array, current_operation being the top), which
+ * a PHP patch release could change without an ABI break. So it only runs
+ * after a self-check against the live implementation passed; the check runs
+ * at the start of a request, while the stack is empty and no fiber exists,
+ * so the swap is either on for a whole request or off for it, never half.
+ * Off means stock PHP 8.6 behaviour, with its cross-fiber limitations. */
+static int fiberio_err_check = 0;	/* 0 not run yet, 1 passed, -1 failed */
+static bool fiberio_err_check_warned = false;
+
+static void fiberio_err_stacks_selfcheck(void)
+{
+	php_stream_error_state *st = &FG(stream_error_state);
+	php_stream_error_operation *op;
+	uint32_t pushed = 0;
+	bool ok = true;
+
+	if (fiberio_err_check != 0) {
+		return;
+	}
+	if (st->operation_depth != 0 || st->operation_floor != 0 || st->refused_operations != 0
+		|| st->current_operation != NULL
+	) {
+		/* Not at rest: try again at the next request. */
+		return;
+	}
+
+	for (uint32_t i = 0; i < PHP_STREAM_ERROR_OPERATION_POOL_SIZE + 1; i++) {
+		php_stream_error_operation *expected;
+
+		op = php_stream_error_operation_begin();
+		if (op == NULL) {
+			ok = false;
+			break;
+		}
+		pushed++;
+		expected = i < PHP_STREAM_ERROR_OPERATION_POOL_SIZE
+			? &st->operation_pool[i]
+			: (st->overflow_operations != NULL ? &st->overflow_operations[0] : NULL);
+		if (op != expected || st->current_operation != op || st->operation_depth != i + 1) {
+			ok = false;
+		}
+	}
+	while (pushed-- > 0) {
+		php_stream_error_operation_abort();
+	}
+	if (st->operation_depth != 0 || st->current_operation != NULL || st->refused_operations != 0) {
+		ok = false;
+	}
+
+	fiberio_err_check = ok ? 1 : -1;
+}
+
+/* For enable(): a one-time warning when the self-check failed. */
+static void fiberio_err_stacks_warn_if_off(void)
+{
+	if (fiberio_err_check == -1 && !fiberio_err_check_warned) {
+		fiberio_err_check_warned = true;
+		php_error_docref(NULL, E_WARNING,
+			"Per-fiber stream error stacks are off: PHP %s handles its stream error operations "
+			"differently than fiberio expects. Stream errors of fibers parked in stream calls "
+			"can be reported in another fiber's call", PHP_VERSION);
+	}
+}
+
 static void fiberio_fiber_switch(zend_fiber_context *from, zend_fiber_context *to)
 {
-	if (!FIBERIO_G(enabled)
-		&& (FIBERIO_G(err_stacks) == NULL || zend_hash_num_elements(FIBERIO_G(err_stacks)) == 0)
-	) {
-		/* Hook off and nothing saved: leave PHP's stack alone. */
+	/* Always on once the self-check passed, also with the hook off: fibers
+	 * may already be suspended inside stream calls when enable() runs (a
+	 * userland stream wrapper that suspends, a disable()/enable() cycle),
+	 * and their operations must already be their own then. */
+	if (fiberio_err_check != 1) {
 		return;
 	}
 
@@ -833,6 +899,7 @@ ZEND_FUNCTION(FiberIo_enable)
 		}
 		FIBERIO_G(enabled) = true;
 	}
+	fiberio_err_stacks_warn_if_off();
 	/* Also on a repeated enable(): the crypto names follow the new hooks. */
 	fiberio_swap_all(hooks);
 
@@ -898,6 +965,14 @@ PHP_MSHUTDOWN_FUNCTION(fiberio)
 	return SUCCESS;
 }
 
+PHP_RINIT_FUNCTION(fiberio)
+{
+	/* Once per process, at a request start, while no fiber exists yet. */
+	fiberio_err_stacks_selfcheck();
+
+	return SUCCESS;
+}
+
 PHP_RSHUTDOWN_FUNCTION(fiberio)
 {
 	fiberio_restore();
@@ -914,6 +989,10 @@ PHP_MINFO_FUNCTION(fiberio)
 	php_info_print_table_row(2, "transports", fiberio_tls_available()
 		? "tcp, unix, ssl, tls, tlsv1.0, tlsv1.1, tlsv1.2, tlsv1.3" : "tcp, unix");
 	php_info_print_table_row(2, "hook active", FIBERIO_G(enabled) ? "yes" : "no");
+	php_info_print_table_row(2, "per-fiber stream error stacks",
+		fiberio_err_check == 1 ? "on (self-check passed)"
+		: fiberio_err_check == -1 ? "off (self-check failed, stock PHP behaviour)"
+		: "pending (self-check not run yet)");
 	php_info_print_table_row(2, "sleep", "sleep, usleep, time_nanosleep, time_sleep_until (opt-in via HOOK_SLEEP)");
 	php_info_print_table_row(2, "DNS", "getaddrinfo in helper threads (gethostbyname, gethostbynamel, tcp:// connect)");
 #ifdef FIBERIO_TEST_DNS_DELAY_MS
@@ -947,7 +1026,7 @@ zend_module_entry fiberio_module_entry = {
 	ext_functions,
 	PHP_MINIT(fiberio),
 	PHP_MSHUTDOWN(fiberio),
-	NULL,                  /* RINIT */
+	PHP_RINIT(fiberio),
 	PHP_RSHUTDOWN(fiberio),
 	PHP_MINFO(fiberio),
 	PHP_FIBERIO_VERSION,
