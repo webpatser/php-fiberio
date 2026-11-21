@@ -17,9 +17,47 @@ minor and are called out in the entry.
   `CHECK_NULL_PATH()`, the CA path INI values are read as `const char *`,
   and the waiter call initialises the new `zend_fcall_info.consumed_args`
   field, which left uninitialised lets PHP 8.6 treat the waiter arguments
-  as consumed and corrupt the heap). Behaviour is unchanged.
+  as consumed and corrupt the heap).
+- Socket and TLS errors on fiberio streams go through the PHP 8.6 stream
+  errors API with the error codes stock uses, so the `error_mode`,
+  `error_store` and `error_handler` stream context options apply to them
+  (a `StreamException` in exception mode instead of a plain warning). As in
+  stock 8.6, a failed socket send is now reported as a warning instead of a
+  notice.
+
+### Added
+
+- The PHP 8.6 socket context options `so_keepalive`, `tcp_keepidle`,
+  `tcp_keepintvl`, `tcp_keepcnt`, `so_linger`, `so_rcvbuf`, `so_sndbuf`
+  and `so_reuseaddr` on fiberio connect, bind and accept sockets, with the
+  stock validation errors for the buffer sizes.
+- `stream_socket_get_crypto_status()` on fiberio streams: TLS streams
+  report `STREAM_CRYPTO_STATUS_WANT_READ` / `_WANT_WRITE` after a
+  non-blocking handshake step or I/O that could not complete, as stock does.
+  Asking does not count as using a stream another fiber is parked on.
+- The `session_reused` key in the `crypto` meta data of fiberio TLS streams.
+- The `session_stream` ssl context option for `ssl://` connects, and the
+  PHP 8.6 session stream semantics (the new stream shares the session
+  stream's `SSL_CTX`, with the 8.6 warnings).
+- `Io\Poll`: a `StreamPollHandle` accepts fiberio tcp, unix and TLS streams.
+  `stream_copy_to_stream()` keeps using the read and write ops instead of
+  the new fd-level copy, which would block the process.
 
 ### Fixed
+
+- Listening sockets opened through fiberio lost `SO_REUSEADDR`: PHP 8.6
+  made it a flag of `php_network_bind_socket_to_local_addr()`, so a server
+  restarted while its old connections sat in `TIME_WAIT` failed to bind.
+- A port outside 0 to 65535 in a tcp address fails with "Failed to parse
+  port of address" as on stock 8.6 instead of wrapping around.
+- The PHP 8.6 TLS client options `session_data`, `session_new_cb`,
+  `psk_client_cb` and `early_data` are no longer ignored: `ssl://` streams
+  that set one go to the stock transport, and enabling crypto on a fiberio
+  `tcp://` stream with one fails with a warning that names the option.
+- TLS peer verification follows the PHP 8.6 texts: a `peer_fingerprint`
+  of the wrong length reports "peer_fingerprint length doesn't match a md5
+  or sha1 hash", every fingerprint failure is reported once, and the CN
+  check reads the raw `commonName` entry (no 1023 byte limit).
 
 - The TLS liveness check (`fiberio_tls_alive()`) now waits only for the
   event OpenSSL asked for (readable for `WANT_READ`, writable for
