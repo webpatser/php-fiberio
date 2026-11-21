@@ -1,5 +1,5 @@
 --TEST--
-Stream errors API: fiberio socket and TLS errors honour the error_mode and error_handler context options, one error at a time
+Stream errors API: fiberio socket and TLS errors honour the error_mode and error_handler context options as on stock
 --EXTENSIONS--
 fiberio
 openssl
@@ -26,8 +26,6 @@ function probe(string $addr, string $otherCa): array
         try {
             return stream_socket_client("ssl://$addr", $errno, $errstr, 5, STREAM_CLIENT_CONNECT, $ctx);
         } catch (StreamException $e) {
-            // fiberio reports each error on its own, so the first terminating
-            // one throws; stock collects the whole call into one exception.
             return [get_class($e), errors($e->getErrors()), $e->getPrevious() === null];
         }
     });
@@ -65,9 +63,9 @@ FiberIo\enable(TestLoop::waiter(...));
 $hooked = tls_in_fiber(fn () => probe($server->addr, $otherCa));
 FiberIo\disable();
 
-// The warnings and their texts match stock; only the grouping differs.
-var_dump($hooked['fingerprint'] === $stock['fingerprint']);
-var_dump($stock['type']);
+var_dump($stock['type'], $hooked['type']);
+unset($stock['type'], $hooked['type']);
+var_dump($hooked === $stock);
 array_walk_recursive($hooked, function (&$v) use ($server): void {
     if (is_string($v)) {
         $v = str_replace($server->addr, 'ADDR', $v);
@@ -77,9 +75,10 @@ var_dump($hooked);
 $server->stop();
 ?>
 --EXPECT--
-bool(true)
 string(14) "tcp_socket/ssl"
-array(4) {
+string(18) "tcp_socket/fiberio"
+bool(true)
+array(3) {
   ["exception"]=>
   array(2) {
     [0]=>
@@ -87,13 +86,22 @@ array(4) {
       [0]=>
       string(15) "StreamException"
       [1]=>
-      array(1) {
+      array(2) {
         [0]=>
         array(3) {
           [0]=>
           string(13) "ProtocolError"
           [1]=>
           string(57) "SSL operation failed with code 1. OpenSSL Error messages:"
+          [2]=>
+          bool(true)
+        }
+        [1]=>
+        array(3) {
+          [0]=>
+          string(13) "ProtocolError"
+          [1]=>
+          string(23) "Failed to enable crypto"
           [2]=>
           bool(true)
         }
@@ -115,9 +123,9 @@ array(4) {
       string(71) "stream_socket_client(): Unable to connect to ssl://ADDR (Unknown error)"
     }
     [2]=>
-    array(2) {
+    array(1) {
       [0]=>
-      array(1) {
+      array(2) {
         [0]=>
         array(3) {
           [0]=>
@@ -127,10 +135,7 @@ array(4) {
           [2]=>
           bool(true)
         }
-      }
-      [1]=>
-      array(1) {
-        [0]=>
+        [1]=>
         array(3) {
           [0]=>
           string(13) "ProtocolError"
@@ -156,6 +161,4 @@ array(4) {
       string(71) "stream_socket_client(): Unable to connect to ssl://ADDR (Unknown error)"
     }
   }
-  ["type"]=>
-  string(18) "tcp_socket/fiberio"
 }

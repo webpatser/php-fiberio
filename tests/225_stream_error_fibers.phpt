@@ -90,27 +90,26 @@ FiberIo\disable();
 --EXPECT--
 == default
 A type: tcp_socket/fiberio
-B warning: stream_socket_client(): Security level must be between 0 and 5
-B error_handler: Security level must be between 0 and 5
 main wrote to A
 A fread: 'hello'
+B warning: stream_socket_client(): Security level must be between 0 and 5
 B warning: stream_socket_client(): SSL: Handshake timed out
-B error_handler: SSL: Handshake timed out
 B warning: stream_socket_client(): Failed to enable crypto
+B error_handler: Security level must be between 0 and 5
+B error_handler: SSL: Handshake timed out
 B error_handler: Failed to enable crypto
 B warning: stream_socket_client(): Unable to connect to ssl://ADDR (Unknown error)
 B returned false
 == exception
 A type: tcp_socket/fiberio
-B error_handler: Security level must be between 0 and 5
 main wrote to A
 A fread: 'hello'
-B threw StreamException: SSL: Handshake timed out
+B threw StreamException: Security level must be between 0 and 5
 == silent
 A type: tcp_socket/fiberio
-B error_handler: Security level must be between 0 and 5
 main wrote to A
 A fread: 'hello'
+B error_handler: Security level must be between 0 and 5
 B error_handler: SSL: Handshake timed out
 B error_handler: Failed to enable crypto
 B warning: stream_socket_client(): Unable to connect to ssl://ADDR (Unknown error)
