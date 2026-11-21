@@ -419,15 +419,23 @@ as alive and does not set the `timed_out` flag.
   one of these options on a hooked `tcp://` stream fails with a warning that
   names the option.
 - **Stream errors API (PHP 8.6)**: PHP keeps the error operations of stream
-  calls on one process-wide stack. While the hook is enabled, fiberio gives
-  every fiber its own: on each fiber switch the operations of the fiber being
-  left are set aside and those of the fiber being entered are put back. A
-  stream error is therefore queued and reported as on stock, at the end of
-  the call that raised it, in that fiber, with that call's `error_mode`,
-  `error_store` and `error_handler`; any number of parked stream calls is
-  fine (stock PHP's limit of 1000 nested operations applies per fiber). This
-  relies on PHP 8.6's `php_stream_error_state` and is checked at build time
-  against PHP 8.6.
+  calls on one process-wide stack. fiberio gives every fiber its own: on each
+  fiber switch the operations of the fiber being left are set aside and those
+  of the fiber being entered are put back, also while the hook is off, so
+  fibers that were already suspended inside stream calls when `enable()` ran
+  keep theirs. A stream error is therefore queued and reported as on stock,
+  at the end of the call that raised it, in that fiber, with that call's
+  `error_mode`, `error_store` and `error_handler`; any number of parked
+  stream calls is fine (stock PHP's limit of 1000 nested operations applies
+  per fiber). The swap relies on how PHP 8.6's `stream_errors.c` hands out
+  operations; the build refuses other minor versions and a self-check at
+  the first request start verifies the running PHP. If the check fails, the
+  swap stays off for the whole process (`php --ri fiberio` shows
+  "per-fiber stream error stacks => off", and `enable()` warns once): PHP's
+  stock behaviour then applies, where an error raised in a fiber parked in a
+  stream call can be reported in another fiber's call, and more than 1000
+  concurrently parked stream calls make every further stream call warn
+  "Stream error operation depth exceeded".
 - **DNS**: `dns_get_record()`, `checkdnsrr()` and `getmxrr()` still block
   (they query the resolver directly, not through `getaddrinfo()`).
 - **curl** (`ext/curl`) is not hooked: it does its own I/O and name

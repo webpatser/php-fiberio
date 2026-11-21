@@ -25,13 +25,17 @@ minor and are called out in the entry.
   and reported at the end of the call as stock does. As in stock 8.6, a
   failed socket send is now an `E_WARNING` instead of an `E_NOTICE`, reported
   when `fwrite()` finishes, and a `StreamException` in exception mode.
-- Every fiber gets its own stack of PHP 8.6 stream error operations while
-  the hook is enabled (a fiber switch observer sets the left fiber's
-  operations aside and restores the entered fiber's). Without it, a stream
-  call parked by fiberio keeps its operation open on PHP's process-wide
-  stack: errors landed in whichever fiber's call was on top, and with 1000
-  parked calls every further stream call warned "Stream error operation
-  depth exceeded".
+- Every fiber gets its own stack of PHP 8.6 stream error operations (a
+  fiber switch observer sets the left fiber's operations aside and restores
+  the entered fiber's), also while the hook is off, so fibers already
+  suspended inside stream calls when `enable()` runs keep theirs. Without it,
+  a stream call parked by fiberio keeps its operation open on PHP's
+  process-wide stack: errors landed in whichever fiber's call was on top,
+  and with 1000 parked calls every further stream call warned "Stream error
+  operation depth exceeded". A self-check at the first request start
+  verifies that the running PHP hands out operations as fiberio expects; if
+  not, the swap stays off for the process (stock behaviour), `enable()` warns
+  once and `phpinfo()` shows "per-fiber stream error stacks => off".
 
 ### Added
 
