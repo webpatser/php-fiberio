@@ -72,8 +72,8 @@ $f->start();
 ?>
 --EXPECT--
 == stock
-0 ValueError: sleep(): Argument #1 ($seconds) must be greater than or equal to 0
-1 ValueError: usleep(): Argument #1 ($microseconds) must be greater than or equal to 0
+0 ValueError: sleep(): Argument #1 ($seconds) must be between 0 and 4294967295
+1 ValueError: usleep(): Argument #1 ($microseconds) must be between 0 and 4294967295
 2 ValueError: time_nanosleep(): Argument #1 ($seconds) must be greater than or equal to 0
 3 ValueError: time_nanosleep(): Argument #2 ($nanoseconds) must be greater than or equal to 0
 4 ValueError: Nanoseconds was not in the range 0 to 999 999 999 or seconds was negative
@@ -87,8 +87,8 @@ bool(true)
 int(0)
 NULL
 == enabled, main
-0 ValueError: sleep(): Argument #1 ($seconds) must be greater than or equal to 0
-1 ValueError: usleep(): Argument #1 ($microseconds) must be greater than or equal to 0
+0 ValueError: sleep(): Argument #1 ($seconds) must be between 0 and 4294967295
+1 ValueError: usleep(): Argument #1 ($microseconds) must be between 0 and 4294967295
 2 ValueError: time_nanosleep(): Argument #1 ($seconds) must be greater than or equal to 0
 3 ValueError: time_nanosleep(): Argument #2 ($nanoseconds) must be greater than or equal to 0
 4 ValueError: Nanoseconds was not in the range 0 to 999 999 999 or seconds was negative
@@ -104,8 +104,8 @@ NULL
 no waiter call
 blocked
 == fiber, no HOOK_SLEEP
-0 ValueError: sleep(): Argument #1 ($seconds) must be greater than or equal to 0
-1 ValueError: usleep(): Argument #1 ($microseconds) must be greater than or equal to 0
+0 ValueError: sleep(): Argument #1 ($seconds) must be between 0 and 4294967295
+1 ValueError: usleep(): Argument #1 ($microseconds) must be between 0 and 4294967295
 2 ValueError: time_nanosleep(): Argument #1 ($seconds) must be greater than or equal to 0
 3 ValueError: time_nanosleep(): Argument #2 ($nanoseconds) must be greater than or equal to 0
 4 ValueError: Nanoseconds was not in the range 0 to 999 999 999 or seconds was negative
@@ -120,8 +120,8 @@ int(0)
 NULL
 no waiter call
 == fiber, hooked
-0 ValueError: sleep(): Argument #1 ($seconds) must be greater than or equal to 0
-1 ValueError: usleep(): Argument #1 ($microseconds) must be greater than or equal to 0
+0 ValueError: sleep(): Argument #1 ($seconds) must be between 0 and 4294967295
+1 ValueError: usleep(): Argument #1 ($microseconds) must be between 0 and 4294967295
 2 ValueError: time_nanosleep(): Argument #1 ($seconds) must be greater than or equal to 0
 3 ValueError: time_nanosleep(): Argument #2 ($nanoseconds) must be greater than or equal to 0
 4 ValueError: Nanoseconds was not in the range 0 to 999 999 999 or seconds was negative
@@ -136,8 +136,8 @@ int(0)
 NULL
 no waiter call
 == disabled
-0 ValueError: sleep(): Argument #1 ($seconds) must be greater than or equal to 0
-1 ValueError: usleep(): Argument #1 ($microseconds) must be greater than or equal to 0
+0 ValueError: sleep(): Argument #1 ($seconds) must be between 0 and 4294967295
+1 ValueError: usleep(): Argument #1 ($microseconds) must be between 0 and 4294967295
 2 ValueError: time_nanosleep(): Argument #1 ($seconds) must be greater than or equal to 0
 3 ValueError: time_nanosleep(): Argument #2 ($nanoseconds) must be greater than or equal to 0
 4 ValueError: Nanoseconds was not in the range 0 to 999 999 999 or seconds was negative

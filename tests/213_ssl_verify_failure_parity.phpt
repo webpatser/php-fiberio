@@ -97,4 +97,4 @@ https, peer name mismatch:
 bool(false)
   file_get_contents(): Peer certificate CN=`fiberio.test' did not match expected CN=`wrong.test'
   file_get_contents(): Failed to enable crypto
-  file_get_contents(%s): Failed to open stream: operation failed
+  file_get_contents(): Failed to open stream: operation failed
