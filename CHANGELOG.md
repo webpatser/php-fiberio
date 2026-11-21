@@ -11,6 +11,11 @@ minor and are called out in the entry.
 
 ### Changed
 
+- The waiter contract is loop-agnostic. The loop-fiber test (`tests/219`) now
+  runs against `Fledge\Loop\FiberIoWaiter` from
+  [webpatser/fledge-loop](https://github.com/webpatser/fledge-loop), the
+  reference implementation, and reads `FIBERIO_LOOP_AUTOLOAD`; CI installs
+  `webpatser/fledge-loop` instead of `revolt/event-loop`.
 - PHP 8.6 is now required; PHP 8.5 is no longer supported. Breaking: the
   extension builds against the PHP 8.6 internals only (`offsetof()` replaces
   the removed `XtOffsetOf()`, `zend_char_has_nul_byte()` replaces the removed

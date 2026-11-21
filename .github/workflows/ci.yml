@@ -102,14 +102,14 @@ jobs:
           docker logs sockdb 2>&1 | tail -20
           exit 1
 
-      # tests/219 needs revolt/event-loop; run-tests passes the environment
+      # tests/219 needs webpatser/fledge-loop; run-tests passes the environment
       # through to the phpt, so GITHUB_ENV reaches it even under make test -n.
-      - name: install revolt/event-loop (tests/219)
+      - name: install webpatser/fledge-loop (tests/219)
         shell: bash
         run: |
-          mkdir -p "$RUNNER_TEMP/revolt"
-          composer require --working-dir="$RUNNER_TEMP/revolt" revolt/event-loop:^1 --no-interaction
-          echo "FIBERIO_REVOLT_AUTOLOAD=$RUNNER_TEMP/revolt/vendor/autoload.php" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/fledge-loop"
+          composer require --working-dir="$RUNNER_TEMP/fledge-loop" webpatser/fledge-loop:^0.1 --no-interaction
+          echo "FIBERIO_LOOP_AUTOLOAD=$RUNNER_TEMP/fledge-loop/vendor/autoload.php" >> "$GITHUB_ENV"
 
       # run-tests.php directly instead of make test: make test runs PHP with
       # -n and extension_dir=modules/, which drops the system's pdo_mysql and
@@ -158,14 +158,14 @@ jobs:
           php -n -d extension=modules/fiberio.so --ri fiberio
           php -n -d extension=modules/fiberio.so --ri fiberio | grep -q '^TLS => enabled$'
 
-      # tests/219 needs revolt/event-loop; run-tests passes the environment
+      # tests/219 needs webpatser/fledge-loop; run-tests passes the environment
       # through to the phpt, so GITHUB_ENV reaches it even under make test -n.
-      - name: install revolt/event-loop (tests/219)
+      - name: install webpatser/fledge-loop (tests/219)
         shell: bash
         run: |
-          mkdir -p "$RUNNER_TEMP/revolt"
-          composer require --working-dir="$RUNNER_TEMP/revolt" revolt/event-loop:^1 --no-interaction
-          echo "FIBERIO_REVOLT_AUTOLOAD=$RUNNER_TEMP/revolt/vendor/autoload.php" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/fledge-loop"
+          composer require --working-dir="$RUNNER_TEMP/fledge-loop" webpatser/fledge-loop:^0.1 --no-interaction
+          echo "FIBERIO_LOOP_AUTOLOAD=$RUNNER_TEMP/fledge-loop/vendor/autoload.php" >> "$GITHUB_ENV"
 
       - name: make test
         run: make test TESTS="--show-diff tests/"

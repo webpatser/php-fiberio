@@ -7,7 +7,7 @@
 A PHP extension that makes stock `pdo_mysql` and other `tcp://`, `unix://`,
 `ssl://` and TLS stream I/O fiber-aware. When a socket read, write or
 connect would block inside a Fiber, fiberio hands the wait to a userland
-waiter (typically the Revolt event loop) and suspends the fiber instead of
+waiter (typically an event loop such as fledge-loop) and suspends the fiber instead of
 blocking the process. Optional hooks do the same for `sleep()` and friends
 and for DNS lookups. Other fibers keep running. Outside a fiber nothing
 changes: the socket blocks in `poll()` exactly as before.
@@ -63,10 +63,10 @@ Or try it without installing: `php -d extension=./modules/fiberio.so your-script
 ## Usage
 
 ```php
-use Fledge\Fiber\Database\Native\RevoltWaiter; // or any waiter, see "Waiter contract"
-use Revolt\EventLoop;
+use Fledge\Loop;
+use Fledge\Loop\FiberIoWaiter; // or any waiter, see "Waiter contract"
 
-FiberIo\enable(new RevoltWaiter());
+FiberIo\enable(new FiberIoWaiter());
 
 $a = EventLoop::queue(fn () => (new PDO($dsn, $user, $pass))->query('SELECT SLEEP(1)'));
 $b = EventLoop::queue(fn () => (new PDO($dsn, $user, $pass))->query('SELECT SLEEP(1)'));
@@ -94,9 +94,9 @@ function __invoke(?resource $stream, int $events, ?float $timeout): bool
   fiber (with `HOOK_SLEEP`, the loop's idle `usleep()` is hooked too); it
   must block there instead (for a timer call, return `false` at once).
 
-The reference implementation for Revolt is
-`Fledge\Fiber\Database\Native\RevoltWaiter` in
-[webpatser/fledge-fiber](https://github.com/webpatser/fledge-fiber). The
+The contract is loop-agnostic. The reference implementation is
+`Fledge\Loop\FiberIoWaiter` in
+[webpatser/fledge-loop](https://github.com/webpatser/fledge-loop). The
 full details are under [The waiter](#the-waiter).
 
 `enable()` takes an optional `$hooks` bitmask, see [Hooks](#hooks).
@@ -165,7 +165,7 @@ function (?resource $stream, int $events, ?float $timeout): bool
   fiberio also hooks the `usleep()` an event loop makes in its own fiber
   while it idles until the next timer, so the waiter can be called from that
   fiber. A waiter must not suspend there (the loop would park on itself:
-  an assertion in Revolt, a hang otherwise); it must block instead. For a
+  an assertion in the loop, a hang otherwise); it must block instead. For a
   timer call, return `false` at once: a `false` before the deadline is
   retried once, then fiberio sleeps the rest blocking. Returning `true`
   there ends `sleep()`, `usleep()` and `time_nanosleep()` early (only
@@ -514,6 +514,10 @@ php run-tests.php -P -q --show-diff -d extension="$PWD/modules/fiberio.so" tests
 CI (`.github/workflows/ci.yml`) runs the full suite on Linux x86_64 and
 arm64 against MySQL 8.0 and MariaDB 11, the non-DB suite on macOS, a ZTS
 build-and-load check, and the C-level suite under Valgrind and ASan + UBSan.
+
+## Origins
+
+Fledge's async layer started as a port of [amphp](https://amphp.org) and its event loop as a port of [Revolt](https://revolt.run), both MIT licensed. Those projects showed how far fibers can take PHP, and Fledge builds on that work. Fledge has since gone its own way: PHP 8.6 only, shaped around Laravel, and maintained independently, so it does not track either project.
 
 ## License
 
