@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        php: ['8.5']
+        php: ['8.6']
         os: [ubuntu-24.04, ubuntu-24.04-arm]
     services:
       mysql:
@@ -134,7 +134,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        php: ['8.5']
+        php: ['8.6']
         os: [macos-15]
     env:
       # No service containers on macOS runners.
@@ -174,15 +174,15 @@ jobs:
           REPORT_EXIT_STATUS: "1"
 
   zts:
-    name: PHP 8.5 ZTS on ubuntu-24.04 (build + load)
+    name: PHP 8.6 ZTS on ubuntu-24.04 (build + load)
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
-      - name: Setup PHP 8.5 ZTS
+      - name: Setup PHP 8.6 ZTS
         uses: shivammathur/setup-php@v2
         with:
-          php-version: '8.5'
+          php-version: '8.6'
           tools: phpize
           coverage: none
         env:
@@ -210,15 +210,15 @@ jobs:
   # connect timeout bounds it. Tests 200 and 205 skip without the define, so
   # any skip of a tests/2* phpt fails this job.
   dns-delay:
-    name: DNS delay build (PHP 8.5 on ubuntu-24.04)
+    name: DNS delay build (PHP 8.6 on ubuntu-24.04)
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
-      - name: Setup PHP 8.5
+      - name: Setup PHP 8.6
         uses: shivammathur/setup-php@v2
         with:
-          php-version: '8.5'
+          php-version: '8.6'
           tools: phpize
           coverage: none
 
@@ -255,15 +255,15 @@ jobs:
   # skip here (make test runs PHP with -n, so pdo_mysql is not loaded). The
   # build-test jobs cover them.
   valgrind:
-    name: Valgrind (PHP 8.5 on ubuntu-24.04)
+    name: Valgrind (PHP 8.6 on ubuntu-24.04)
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
-      - name: Setup PHP 8.5
+      - name: Setup PHP 8.6
         uses: shivammathur/setup-php@v2
         with:
-          php-version: '8.5'
+          php-version: '8.6'
           tools: phpize
           coverage: none
 
@@ -285,7 +285,7 @@ jobs:
           REPORT_EXIT_STATUS: "1"
 
   asan:
-    name: ASan + UBSan (PHP 8.5 on ubuntu-24.04)
+    name: ASan + UBSan (PHP 8.6 on ubuntu-24.04)
     runs-on: ubuntu-24.04
     env:
       NO_INTERACTION: "1"
@@ -296,10 +296,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Setup PHP 8.5
+      - name: Setup PHP 8.6
         uses: shivammathur/setup-php@v2
         with:
-          php-version: '8.5'
+          php-version: '8.6'
           tools: phpize
           coverage: none
 

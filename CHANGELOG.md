@@ -7,6 +7,18 @@ minor and are called out in the entry.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-11-21
+
+### Changed
+
+- PHP 8.6 is now required; PHP 8.5 is no longer supported. Breaking: the
+  extension builds against the PHP 8.6 internals only (`offsetof()` replaces
+  the removed `XtOffsetOf()`, `zend_char_has_nul_byte()` replaces the removed
+  `CHECK_NULL_PATH()`, the CA path INI values are read as `const char *`,
+  and the waiter call initialises the new `zend_fcall_info.consumed_args`
+  field, which left uninitialised lets PHP 8.6 treat the waiter arguments
+  as consumed and corrupt the heap). Behaviour is unchanged.
+
 ### Fixed
 
 - The TLS liveness check (`fiberio_tls_alive()`) now waits only for the
@@ -176,6 +188,7 @@ minor and are called out in the entry.
 - DNS resolution stays a blocking `getaddrinfo()`.
 - `enable()` throws on ZTS builds.
 
+[0.4.0]: https://github.com/webpatser/php-fiberio/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/webpatser/php-fiberio/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/webpatser/php-fiberio/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/webpatser/php-fiberio/compare/v0.1.0...v0.2.0

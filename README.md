@@ -1,7 +1,7 @@
 # php-fiberio
 
 [![CI](https://github.com/webpatser/php-fiberio/actions/workflows/ci.yml/badge.svg)](https://github.com/webpatser/php-fiberio/actions/workflows/ci.yml)
-![PHP 8.5](https://img.shields.io/badge/PHP-8.5-777BB4?logo=php&logoColor=white)
+![PHP 8.6](https://img.shields.io/badge/PHP-8.6-777BB4?logo=php&logoColor=white)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 A PHP extension that makes stock `pdo_mysql` and other `tcp://`, `unix://`,
@@ -25,8 +25,8 @@ of two, and you keep real PDO behaviour: error codes, quoting, fetch modes.
 
 ## Requirements
 
-- PHP 8.5, non-thread-safe (NTS). ZTS builds load the extension but
-  `enable()` throws.
+- PHP 8.6 (8.5 is no longer supported since 0.4.0), non-thread-safe (NTS).
+  ZTS builds load the extension but `enable()` throws.
 - Linux or macOS (needs `MSG_DONTWAIT`).
 - OpenSSL >= 1.1.1 at build time for TLS support (optional); `ext/openssl`
   loaded at runtime for TLS.
