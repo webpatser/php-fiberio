@@ -41,6 +41,7 @@ function probe(string $tlsAddr, string $ca): array
     $c = stream_socket_client('tcp://' . stream_socket_get_name($srv, false), $errno, $errstr, 1);
     $a = stream_socket_accept($srv, 1);
     fwrite($c, "x");
+    $out['types'][] = stream_get_meta_data($c)['stream_type'];
     $out['tcp'] = poll_pair($a, $c);
     fclose($a);
     fclose($c);
@@ -52,6 +53,7 @@ function probe(string $tlsAddr, string $ca): array
     $c = stream_socket_client("unix://$path", $errno, $errstr, 1);
     $a = stream_socket_accept($srv, 1);
     fwrite($c, "x");
+    $out['types'][] = stream_get_meta_data($c)['stream_type'];
     $out['unix'] = poll_pair($a, $c);
     fclose($a);
     fclose($c);
@@ -61,6 +63,7 @@ function probe(string $tlsAddr, string $ca): array
     $ctx = stream_context_create(['ssl' => ['cafile' => $ca, 'peer_name' => 'fiberio.test']]);
     $s = stream_socket_client("ssl://$tlsAddr", $errno, $errstr, 5, STREAM_CLIENT_CONNECT, $ctx);
     fwrite($s, "PING p\n");
+    $out['types'][] = stream_get_meta_data($s)['stream_type'];
     $out['tls'] = [poll_one($s, Io\Poll\Event::Read), trim(fgets($s))];
     fclose($s);
 
@@ -75,11 +78,30 @@ FiberIo\enable(TestLoop::waiter(...));
 $hooked = tls_in_fiber(fn () => probe($server->addr, $ca));
 FiberIo\disable();
 
+// Stock and fiberio name their streams differently; everything else matches.
+var_dump($stock['types'], $hooked['types']);
+unset($stock['types'], $hooked['types']);
 var_dump($hooked === $stock);
 var_dump($hooked);
 $server->stop();
 ?>
 --EXPECT--
+array(3) {
+  [0]=>
+  string(14) "tcp_socket/ssl"
+  [1]=>
+  string(11) "unix_socket"
+  [2]=>
+  string(14) "tcp_socket/ssl"
+}
+array(3) {
+  [0]=>
+  string(18) "tcp_socket/fiberio"
+  [1]=>
+  string(19) "unix_socket/fiberio"
+  [2]=>
+  string(18) "tcp_socket/fiberio"
+}
 bool(true)
 array(3) {
   ["tcp"]=>

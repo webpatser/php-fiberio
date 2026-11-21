@@ -63,6 +63,9 @@ function probe(): array
     $bad = stream_context_create(['socket' => ['so_rcvbuf' => 0]]);
     $r = @stream_socket_client('tcp://127.0.0.1:1', $errno, $errstr, 1, STREAM_CLIENT_CONNECT, $bad);
     $out['bad_rcvbuf_client'] = [$r, $errno, $errstr];
+    $bad = stream_context_create(['socket' => ['so_rcvbuf' => 2147483648]]);
+    $r = @stream_socket_client('tcp://127.0.0.1:1', $errno, $errstr, 1, STREAM_CLIENT_CONNECT, $bad);
+    $out['huge_rcvbuf_client'] = [$r, $errno, $errstr];
     $bad = stream_context_create(['socket' => ['so_sndbuf' => -1]]);
     $r = @stream_socket_server('tcp://127.0.0.1:0', $errno, $errstr, STREAM_SERVER_BIND | STREAM_SERVER_LISTEN, $bad);
     $out['bad_sndbuf_server'] = [$r, $errno, $errstr];
@@ -93,7 +96,7 @@ echo "client: keepalive=", var_export($hooked['client']['keepalive'], true),
     " keepidle={$hooked['client']['keepidle']} keepintvl={$hooked['client']['keepintvl']}",
     " keepcnt={$hooked['client']['keepcnt']} linger=", var_export($hooked['client']['linger'][0], true), "\n";
 var_dump($hooked['no_reuseaddr']);
-var_dump($hooked['bad_rcvbuf_client'][2], $hooked['bad_sndbuf_server'][2], $hooked['port_out_of_range'][2]);
+var_dump($hooked['bad_rcvbuf_client'][2], $hooked['huge_rcvbuf_client'][2], $hooked['bad_sndbuf_server'][2], $hooked['port_out_of_range'][2]);
 ?>
 --EXPECT--
 string(14) "tcp_socket/ssl"
@@ -102,6 +105,7 @@ bool(true)
 listener: keepalive=true reuseaddr=true
 client: keepalive=true keepidle=31 keepintvl=7 keepcnt=4 linger=true
 bool(false)
+string(57) "so_rcvbuf context option must be between 1 and 2147483647"
 string(57) "so_rcvbuf context option must be between 1 and 2147483647"
 string(57) "so_sndbuf context option must be between 1 and 2147483647"
 string(49) "Failed to parse port of address "127.0.0.1:70000""

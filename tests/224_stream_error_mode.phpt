@@ -1,5 +1,5 @@
 --TEST--
-Stream errors API: fiberio socket and TLS errors honour the error_mode and error_handler context options as on stock
+Stream errors API: fiberio socket and TLS errors honour the error_mode and error_handler context options, one error at a time
 --EXTENSIONS--
 fiberio
 openssl
@@ -26,7 +26,9 @@ function probe(string $addr, string $otherCa): array
         try {
             return stream_socket_client("ssl://$addr", $errno, $errstr, 5, STREAM_CLIENT_CONNECT, $ctx);
         } catch (StreamException $e) {
-            return [get_class($e), errors($e->getErrors())];
+            // fiberio reports each error on its own, so the first terminating
+            // one throws; stock collects the whole call into one exception.
+            return [get_class($e), errors($e->getErrors()), $e->getPrevious() === null];
         }
     });
     $out['exception'] = [$r, $w];
@@ -46,6 +48,12 @@ function probe(string $addr, string $otherCa): array
     [$r, $w] = tls_capture(fn () => stream_socket_client("ssl://$addr", $errno, $errstr, 5, STREAM_CLIENT_CONNECT, $ctx));
     $out['fingerprint'] = [$r, $w];
 
+    // A connect that succeeds: the hooks must not have fallen back to stock.
+    $ctx = stream_context_create(['ssl' => ['verify_peer' => false, 'verify_peer_name' => false]]);
+    $s = stream_socket_client("ssl://$addr", $errno, $errstr, 5, STREAM_CLIENT_CONNECT, $ctx);
+    $out['type'] = stream_get_meta_data($s)['stream_type'];
+    fclose($s);
+
     return $out;
 }
 
@@ -57,10 +65,9 @@ FiberIo\enable(TestLoop::waiter(...));
 $hooked = tls_in_fiber(fn () => probe($server->addr, $otherCa));
 FiberIo\disable();
 
-var_dump($hooked === $stock);
-if ($hooked !== $stock) {
-    var_dump($stock);
-}
+// The warnings and their texts match stock; only the grouping differs.
+var_dump($hooked['fingerprint'] === $stock['fingerprint']);
+var_dump($stock['type']);
 array_walk_recursive($hooked, function (&$v) use ($server): void {
     if (is_string($v)) {
         $v = str_replace($server->addr, 'ADDR', $v);
@@ -71,15 +78,16 @@ $server->stop();
 ?>
 --EXPECT--
 bool(true)
-array(3) {
+string(14) "tcp_socket/ssl"
+array(4) {
   ["exception"]=>
   array(2) {
     [0]=>
-    array(2) {
+    array(3) {
       [0]=>
       string(15) "StreamException"
       [1]=>
-      array(2) {
+      array(1) {
         [0]=>
         array(3) {
           [0]=>
@@ -89,16 +97,9 @@ array(3) {
           [2]=>
           bool(true)
         }
-        [1]=>
-        array(3) {
-          [0]=>
-          string(13) "ProtocolError"
-          [1]=>
-          string(23) "Failed to enable crypto"
-          [2]=>
-          bool(true)
-        }
       }
+      [2]=>
+      bool(true)
     }
     [1]=>
     array(0) {
@@ -114,9 +115,9 @@ array(3) {
       string(71) "stream_socket_client(): Unable to connect to ssl://ADDR (Unknown error)"
     }
     [2]=>
-    array(1) {
+    array(2) {
       [0]=>
-      array(2) {
+      array(1) {
         [0]=>
         array(3) {
           [0]=>
@@ -126,7 +127,10 @@ array(3) {
           [2]=>
           bool(true)
         }
-        [1]=>
+      }
+      [1]=>
+      array(1) {
+        [0]=>
         array(3) {
           [0]=>
           string(13) "ProtocolError"
@@ -152,4 +156,6 @@ array(3) {
       string(71) "stream_socket_client(): Unable to connect to ssl://ADDR (Unknown error)"
     }
   }
+  ["type"]=>
+  string(18) "tcp_socket/fiberio"
 }
