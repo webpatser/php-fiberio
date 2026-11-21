@@ -284,6 +284,39 @@ static void fiberio_unpark(php_stream *stream, fiberio_sock *sock, int park)
  * the same stream: a second reader or a second writer would share the read
  * buffer or the partial write, and a TLS stream allows one operation at a
  * time. */
+/* PHP 8.6 keeps stream errors on one process-wide stack of operations
+ * (main/streams/stream_errors.c). Every userland stream function opens one
+ * and only closes it when it returns, so it stays open while fiberio parks
+ * the fiber, and other fibers push and pop theirs on top meanwhile. An error
+ * added to "the current operation" can therefore land in another fiber's
+ * call and be reported there. Here each error gets an operation of its own,
+ * opened and closed with nothing in between that can park: begin pushes a
+ * fresh operation on top, end pops exactly that one, reports it with this
+ * stream's context and makes the outer operation current again without
+ * touching its errors (php_stream_error_operation_begin() and _end()). */
+void fiberio_stream_error(php_stream *stream, int severity, bool terminating,
+		zend_enum_StreamErrorCode code, const char *fmt, ...)
+{
+	va_list args;
+	zend_string *message;
+
+	va_start(args, fmt);
+	message = vstrpprintf(0, fmt, args);
+	va_end(args);
+
+	if (php_stream_error_operation_begin() == NULL) {
+		/* Depth limit reached: the error would join the outer operation,
+		 * so report it directly instead. */
+		php_error_docref(NULL, severity, "%s", ZSTR_VAL(message));
+		zend_string_release(message);
+		return;
+	}
+
+	php_stream_error(stream, NULL, severity, terminating, code, "%s", ZSTR_VAL(message));
+	php_stream_error_operation_end_for_stream(stream);
+	zend_string_release(message);
+}
+
 bool fiberio_stream_busy(fiberio_sock *sock, int op)
 {
 	int conflict = sock->tls != NULL ? FIBERIO_PARK_BOTH : op;

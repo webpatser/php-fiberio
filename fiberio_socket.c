@@ -108,7 +108,7 @@ static ssize_t fiberio_sockop_write(php_stream *stream, const char *buf, size_t 
 
 		if (!(stream->flags & PHP_STREAM_FLAG_SUPPRESS_ERRORS)) {
 			char *estr = php_socket_strerror(err, NULL, 0);
-			php_stream_warn(stream, NetworkSendFailed,
+			fiberio_stream_warn(stream, NetworkSendFailed,
 					"Send of %zu bytes failed with errno=%d %s", count, err, estr);
 			efree(estr);
 		}
@@ -452,7 +452,7 @@ static int fiberio_sockop_set_option(php_stream *stream, int option, int value, 
 							xparam->inputs.addr, xparam->inputs.addrlen);
 					if (xparam->outputs.returncode == -1) {
 						char *err = php_socket_strerror(php_socket_errno(), NULL, 0);
-						php_stream_warn(stream, NetworkSendFailed, "%s", err);
+						fiberio_stream_warn(stream, NetworkSendFailed, "%s", err);
 						efree(err);
 					}
 					return PHP_STREAM_OPTION_RETURN_OK;
@@ -512,7 +512,7 @@ static inline void fiberio_parse_unix_address(php_stream *stream, php_stream_xpo
 
 	if (xparam->inputs.namelen > max_length) {
 		xparam->inputs.namelen = max_length;
-		php_stream_notice(stream, InvalidPath,
+		fiberio_stream_notice(stream, InvalidPath,
 				"socket path exceeded the maximum allowed length of %lu bytes and was truncated",
 				max_length);
 	}
@@ -1269,7 +1269,7 @@ static int fiberio_tcp_set_option(php_stream *stream, int option, int value, voi
 					) {
 						/* A throwing waiter already reports the failure. */
 						if (!EG(exception)) {
-							php_stream_warn(stream, ProtocolError, "Failed to enable crypto");
+							fiberio_stream_warn(stream, ProtocolError, "Failed to enable crypto");
 						}
 						xparam->outputs.returncode = -1;
 					}
