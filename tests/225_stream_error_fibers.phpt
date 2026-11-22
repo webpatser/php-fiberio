@@ -77,7 +77,9 @@ function run(string $mode): array
     });
     restore_error_handler();
 
-    return array_map(fn (string $l) => preg_replace('/127\.0\.0\.1:\d+/', 'ADDR', $l), $log);
+    // Plain str_replace, not preg_replace: the PCRE JIT's vectorised scans
+    // read uninitialised bytes on purpose, which valgrind reports.
+    return str_replace([$addrA, $addrB], 'ADDR', $log);
 }
 
 FiberIo\enable(TestLoop::waiter(...));
