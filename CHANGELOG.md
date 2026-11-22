@@ -5,9 +5,7 @@ All notable changes to this project go here. Format follows
 once the project hits 1.0; until then, breaking changes can land in any 0.x
 minor and are called out in the entry.
 
-## [Unreleased]
-
-## [0.4.0] - 2026-11-21
+## [0.4.0] - 2026-11-22
 
 ### Changed
 
