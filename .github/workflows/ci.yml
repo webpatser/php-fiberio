@@ -284,6 +284,15 @@ jobs:
           NO_INTERACTION: "1"
           REPORT_EXIT_STATUS: "1"
 
+      - name: print Valgrind reports
+        if: failure()
+        run: |
+          for f in tests/*.mem; do
+            [ -e "$f" ] || continue
+            echo "===== $f"
+            cat "$f"
+          done
+
   asan:
     name: ASan + UBSan (PHP 8.6 on ubuntu-24.04)
     runs-on: ubuntu-24.04
